@@ -855,7 +855,9 @@ public class PropertyAnalyzer {
                         + ", less than " + RunMode.defaultReplicationNum());
             }
         } else {
-            if (replicationNum > backendIds.size()) {
+            int minReplicationNum = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo()
+                    .getMinReplicationNumForCreate(replicationNum);
+            if (minReplicationNum > backendIds.size()) {
                 throw new SemanticException("Table replication num should be less than " +
                         "of equal to the number of available BE nodes. "
                         + "You can change this default by setting the replication_num table properties. "

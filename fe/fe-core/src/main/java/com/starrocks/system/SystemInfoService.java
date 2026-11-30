@@ -1063,6 +1063,17 @@ public class SystemInfoService implements GsonPostProcessable {
         return idToBackendRef.size();
     }
 
+    /**
+     * The fewest replicas the tablets of a new table or partition may be created with,
+     * see {@link Config#enable_create_tablet_with_quorum_replicas}.
+     */
+    public int getMinReplicationNumForCreate(int replicationNum) {
+        if (!Config.enable_create_tablet_with_quorum_replicas || replicationNum > getRetainedBackendNumber()) {
+            return replicationNum;
+        }
+        return replicationNum / 2 + 1;
+    }
+
     public int getTotalComputeNodeNumber() {
         return idToComputeNodeRef.size();
     }
