@@ -41,13 +41,16 @@
 #include <boost/algorithm/string.hpp>
 #include <cctype>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <string_view>
 #include <vector>
 
 #include "common/configbase.h"
+#include "common/logging.h"
 #include "http/action/profile_utils.h"
+#include "http/utils.h"
 #include "http/web_page_handler.h"
 #include "jemalloc/jemalloc.h"
 #include "runtime/exec_env.h"
@@ -118,6 +121,21 @@ void print_mem_str(std::stringstream* output, const MemTracker::SimpleItem& item
 void MemTrackerWebPageHandler::handle(MemTracker* mem_tracker, const WebPageHandler::ArgumentMap& args,
                                       std::stringstream* output) {
     (*output) << "<h1>Memory Usage Detail</h1>\n";
+
+    size_t upper_level = 2;
+    auto iter = args.find("upper_level");
+    if (iter != args.end()) {
+        int64_t requested_level = 0;
+        Status st = parse_int64_param("upper_level", iter->second, &requested_level, 0,
+                                      std::numeric_limits<int32_t>::max());
+        if (st.ok()) {
+            upper_level = static_cast<size_t>(requested_level);
+        } else {
+            LOG(WARNING) << st;
+            (*output) << "<p><strong>Invalid upper_level.</strong> Showing " << upper_level << " levels.</p>\n";
+        }
+    }
+
     (*output) << "<table data-toggle='table' "
                  "       data-page-size='25' "
                  "       data-pagination='true' "
@@ -135,14 +153,6 @@ void MemTrackerWebPageHandler::handle(MemTracker* mem_tracker, const WebPageHand
                  "    data-sortable='true' "
                  ">Peak Consumption</th>";
     (*output) << "<tbody>\n";
-
-    size_t upper_level;
-    auto iter = args.find("upper_level");
-    if (iter != args.end()) {
-        upper_level = std::stol(iter->second);
-    } else {
-        upper_level = 2;
-    }
 
     MemTracker* start_mem_tracker;
     iter = args.find("type");
@@ -176,7 +186,8 @@ void MemTrackerWebPageHandler::handle(MemTracker* mem_tracker, const WebPageHand
             auto* update_item = update_mem_tracker->get_snapshot(&obj_pool, upper_level);
             update_item->parent = root;
 
-            // passthrough memory tracker not in RootMemTrackerTree
+            // passthrough memory tracker not in RootMemTrackerTree. It only mirrors bytes that the query
+            // trackers (and so the process tracker) already count, so it is shown for diagnosis only.
             MemTracker* passthrough_mem_tracker = GlobalEnv::GetInstance()->passthrough_mem_tracker();
             auto* passthrough_item = passthrough_mem_tracker->get_snapshot(&obj_pool, upper_level);
             passthrough_item->parent = root;

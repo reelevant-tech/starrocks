@@ -13,7 +13,7 @@ description: "Alphabetical i - p"
 - [非同期マテリアライズドビューのメトリクスに関するメトリクス](../metrics-materialized_view.md)
 - [共有データダッシュボードのメトリクス、およびスターレットダッシュボードのメトリクスに関するメトリクス](../metrics-shared-data.md)
 
-StarRocksクラスターの監視サービスを構築する方法の詳細については、以下を参照してください。[監視とアラート](../monitoring.md)。
+StarRocksクラスターの監視サービスを構築する方法の詳細については、以下を参照してください。[監視とアラート](../prometheus_grafana.md)。
 
 :::
 
@@ -210,6 +210,55 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - 単位: バイト
 - 説明: JITコンパイルされた関数キャッシュによって使用されるメモリ。
 
+## `jvm_heap_size_bytes`
+
+- 単位: バイト
+- タイプ: 瞬時値
+- ラベル: `type` (`used`、`committed`、または `max`)
+- 説明: BE プロセスに組み込まれた JVM のヒープメモリ。`used` はオブジェクトが占有しているメモリ、`committed` は JVM がオペレーティングシステムから確保しているメモリ、`max` はヒープサイズの上限です。FE ノードも自身の JVM について同じ名前のメトリクスをエクスポートしますが、ここでは BE のメトリクスについて説明します。
+  - BE の JVM メトリクス (このセクションのすべての `jvm_*_size_bytes` メトリクス) は、BE 設定項目 `enable_jvm_metrics` が `true` (デフォルト) で、BE 起動時に環境変数 `JAVA_HOME` が設定されている場合にのみエクスポートされます。
+  - BE はこれらのメトリクスを収集するために JVM を起動しません。BE プロセス内で JVM が作成されるまで (たとえば HDFS へのアクセス、JNI ベースのスキャナー、Java UDF の使用時)、すべての値は `0` のままです。
+  - BE 設定項目 `enable_metric_calculator` が `true` (デフォルト) の場合、値は 15 秒ごとに更新されます。それ以外の場合は、メトリクスの取得時に更新されます。
+  - `enable_jvm_memory_tracker` が `true` (デフォルト) の場合、コミット済みのヒープメモリと非ヒープメモリは BE の `jvm` メモリトラッカーにも計上されます。
+
+## `jvm_non_heap_size_bytes`
+
+- 単位: バイト
+- タイプ: 瞬時値
+- ラベル: `type` (`used` または `committed`)
+- 説明: BE プロセスに組み込まれた JVM の非ヒープメモリ (Metaspace やコードキャッシュなど)。`max` の値はエクスポートされません。BE の JVM メトリクスがエクスポートされる条件については、[`jvm_heap_size_bytes`](#jvm_heap_size_bytes) を参照してください。
+
+## `jvm_old_size_bytes`
+
+- 単位: バイト
+- タイプ: 瞬時値
+- ラベル: `type` (`used`、`committed`、`max`、`peak_used`、または `peak_max`)
+- 説明: BE プロセスに組み込まれた JVM の Old 世代メモリプール。各 `type` の意味とサポートされるガベージコレクターについては、[`jvm_young_size_bytes`](#jvm_young_size_bytes) を参照してください。
+
+## `jvm_perm_size_bytes`
+
+- 単位: バイト
+- タイプ: 瞬時値
+- ラベル: `type` (`used`、`committed`、`max`、`peak_used`、または `peak_max`)
+- 説明: BE プロセスに組み込まれた JVM の Metaspace (Java 7 以前では Permanent 世代)。JVM オプション `-XX:MaxMetaspaceSize` が設定されていない限り Metaspace には上限が定義されていないため、`max` と `peak_max` は通常 `-1` です。各 `type` の意味については、[`jvm_young_size_bytes`](#jvm_young_size_bytes) を参照してください。
+
+## `jvm_survivor_size_bytes`
+
+- 単位: バイト
+- タイプ: 瞬時値
+- ラベル: `type` (`used`、`committed`、`max`、`peak_used`、または `peak_max`)
+- 説明: BE プロセスに組み込まれた JVM の Survivor 領域メモリプール。デフォルトの G1 コレクターを使用する場合、`max` と `peak_max` は `-1` です。各 `type` の意味とサポートされるガベージコレクターについては、[`jvm_young_size_bytes`](#jvm_young_size_bytes) を参照してください。
+
+## `jvm_young_size_bytes`
+
+- 単位: バイト
+- タイプ: 瞬時値
+- ラベル: `type` (`used`、`committed`、`max`、`peak_used`、または `peak_max`)
+- 説明: BE プロセスに組み込まれた JVM の Young 世代 (Eden 領域) メモリプール。デフォルトの G1 コレクターを使用する場合、`max` と `peak_max` は `-1` です。BE の JVM メトリクスがエクスポートされる条件については、[`jvm_heap_size_bytes`](#jvm_heap_size_bytes) を参照してください。
+  - `used`、`committed`、`max` はメモリプールの現在の使用状況です。`peak_used` と `peak_max` は、JVM がメモリプールについて記録するピーク使用状況 (`MemoryPoolMXBean.getPeakUsage()`) から取得されます。`peak_used` は `used` の最大値で、`peak_max` はそのピーク使用状況の記録に含まれる `max` フィールドです。`peak_max` は `max` の最大値を別途追跡したものではないため、メモリプールの容量を監視するには `peak_max` ではなく `max` を使用してください。ピーク使用状況は、JVM の起動時または最後にリセットされた時点から記録されます。BE はピーク使用状況をリセットしないため、リセットされるのは BE の再起動時だけです。
+  - `max` または `peak_max` が `-1` の場合、そのメモリプールにはサイズの上限が定義されていないことを意味します。エラーを示すものではありません。
+  - `jvm_young_size_bytes`、`jvm_survivor_size_bytes`、`jvm_old_size_bytes` はメモリプール名で照合されるため、JVM が Serial、Parallel、CMS、または G1 ガベージコレクターを使用している場合にのみ値が設定されます。ZGC または Shenandoah では `0` のままです。`jvm_heap_size_bytes` と `jvm_non_heap_size_bytes` は影響を受けません。
+
 ## `lake_compaction_failed`
 
 - 単位: 件数
@@ -277,6 +326,48 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 
 - 単位: カウント
 - 説明: RPCスレッドプールの現在のサイズ。これは、ルーチンロードとテーブル関数を介したロードの処理に使用されます。デフォルト値は10で、最大値は1000です。この値は、スレッドプールの使用状況に基づいて動的に調整されます。
+
+## `load_sink_close_active_threads`
+
+- 単位: カウント
+- タイプ: 瞬時値
+- 説明: ロード Sink クローズスレッドプールで実行中のクローズ処理の数。共有データクラスタでは、各クローズ処理がロードの結合トランザクションログをオブジェクトストレージに書き込みます。
+
+## `load_sink_close_execute_time_ns_total`
+
+- 単位: ナノ秒
+- タイプ: 累積
+- 説明: 完了したロード Sink クローズタスクの累積実行時間。クローズ中の待機とオブジェクトストレージへの書き込み時間を含み、各タスクの終了時に更新されます。
+
+## `load_sink_close_executed_tasks_total`
+
+- 単位: カウント
+- タイプ: 累積
+- 説明: スレッドプールで完了したロード Sink クローズタスクの数。エラーを返したクローズタスクも含みます。
+
+## `load_sink_close_pending_time_ns_total`
+
+- 単位: ナノ秒
+- タイプ: 累積
+- 説明: 完了したロード Sink クローズタスクがスレッドプールのキューで待機した累積時間。各タスクの終了時に更新され、現在キューで待機中のタスクはまだ含まれません。
+
+## `load_sink_close_queue_count`
+
+- 単位: カウント
+- タイプ: 瞬時値
+- 説明: ロード Sink クローズスレッドプールのキューで待機しているクローズ処理の数。値が増え続ける場合、オブジェクトストレージへの書き込みがロードの完了に追いついていません。
+
+## `load_sink_close_running_threads`
+
+- 単位: カウント
+- タイプ: 瞬時値
+- 説明: ロード Sink クローズスレッドプールのスレッド数。
+
+## `load_sink_close_threadpool_size`
+
+- 単位: カウント
+- タイプ: 瞬時値
+- 説明: ロード Sink クローズスレッドプールの最大スレッド数。`load_sink_close_thread_pool_num_max` で設定します。
 
 ## `local_column_pool_bytes (Deprecated)`
 
@@ -496,10 +587,27 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - 単位: カウント
 - 説明: BEのパイプラインエグゼキュータのドライバーのスケジューリング時間の累積数。
 
+## `pipe_drivers`
+
+- 単位: カウント
+- 説明: BE のアドミッション制御が現在予約している論理 driver 容量。fragment が driver と operator をインスタンス化する間に保持する予約と、インスタンス化後も解放されていない予約を含みます。colocate 実行グループを含む論理 DOP の計数規則に従う値であり、生成済み driver オブジェクト数や実行中のスレッド数ではありません。準備の失敗や fragment の完了などで予約が解放されると、この値は減少します。
+
 ## `pipe_poller_block_queue_len`
 
 - 単位: カウント
 - 説明: パイプラインエンジン内のPipelineDriverPollerのブロックキューの現在の長さ。
+
+## `pipe_poller_max_driver_check`
+
+- 単位: マイクロ秒
+- タイプ: サマリー
+- 説明: PipelineDriverPollerの1回のポーリングで、最も時間がかかった単一ドライバーのチェックに要した時間。値が大きい場合、1つのブロック中ドライバーのチェックがポーリング全体を遅らせています。
+
+## `pipe_poller_pass`
+
+- 単位: マイクロ秒
+- タイプ: サマリー
+- 説明: PipelineDriverPollerがブロック中のドライバーを1回ポーリングするのに要した時間。各エグゼキュータセットのポーラースレッドは1つだけのため、1回のポーリングが長いと、そのスレッドを待つすべてのドライバーが遅れます。直近のウィンドウ内の最大値は `pipe_poller_pass_max_latency` で確認できます。
 
 ## `pipe_prepare_pool_queue_len`
 
@@ -552,6 +660,8 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 
 - 単位: バイト
 - 説明: このプロセスが使用するメモリ。
+
+このメトリクスには、`passthrough_mem_bytes` が追跡するローカル pass-through バッファのメモリが含まれます。pass-through メトリクスはプロセス合計の一部であり、追加のメモリではありません。合計使用量を計算する際に両者を加算しないでください。このメモリ計上値はコンテナの RSS とは異なります。
 
 ## `process_thread_num`
 

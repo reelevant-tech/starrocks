@@ -24,6 +24,7 @@
 #include "formats/orc/orc_memory_pool.h"
 #include "formats/orc/orc_min_max_decoder.h"
 #include "formats/orc/utils.h"
+#include "formats/reserved_columns.h"
 #include "gen_cpp/orc_proto.pb.h"
 #include "simd/simd.h"
 #include "storage/chunk_helper.h"
@@ -34,10 +35,13 @@ namespace starrocks {
 
 struct SplitContext : public HdfsSplitContext {
     std::shared_ptr<std::string> footer;
+    // the file's deletes, built once by the task that splits the file: they are keyed by file-level row numbers
+    SkipRowsContextPtr skip_rows_ctx;
 
     HdfsSplitContextPtr clone() override {
         auto ctx = std::make_unique<SplitContext>();
         ctx->footer = footer;
+        ctx->skip_rows_ctx = skip_rows_ctx;
         return ctx;
     }
 };
@@ -327,7 +331,7 @@ Status HdfsOrcScanner::build_iceberg_delete_builder() {
 
     for (const auto& delete_file : _scanner_ctx->table_specific.iceberg_delete_files) {
         if (delete_file->file_content == TIcebergFileContent::POSITION_DELETES) {
-            RETURN_IF_ERROR(iceberg_delete_builder->build_orc(*delete_file));
+            RETURN_IF_ERROR(iceberg_delete_builder->build_position_delete(*delete_file, THdfsFileFormat::ORC));
         } else {
             const auto s = strings::Substitute("Unsupported iceberg file content: $0 in the scanner thread",
                                                delete_file->file_content);
@@ -397,16 +401,36 @@ Status HdfsOrcScanner::build_io_ranges(ORCHdfsFileStream* file_stream, const std
 }
 
 Status HdfsOrcScanner::resolve_columns(orc::Reader* reader) {
+    // An Iceberg ORC file with field ids is resolved by id: its columns are named by their current Iceberg names
+    // and mapped by position, so a renamed column still reads its data.
+    _iceberg_column_names.clear();
+    const TIcebergSchema* lake_schema = _scanner_ctx->table_specific.iceberg_schema;
+    if (lake_schema != nullptr) {
+        if (auto names = OrcMappingFactory::iceberg_column_names(reader->getType(), *lake_schema)) {
+            _iceberg_column_names = std::move(*names);
+        }
+    }
     std::unordered_set<std::string> known_column_names;
-    OrcChunkReader::build_column_name_set(&known_column_names, &_scanner_ctx->hive_column_names, reader->getType(),
-                                          _scanner_ctx->options.case_sensitive,
-                                          _scanner_ctx->options.orc_use_column_names);
+    OrcChunkReader::build_column_name_set(&known_column_names, column_names(), reader->getType(),
+                                          _scanner_ctx->options.case_sensitive, use_orc_column_names());
     RETURN_IF_ERROR(_scanner_ctx->update_materialized_columns(known_column_names));
     ASSIGN_OR_RETURN(auto skip, _scanner_ctx->should_skip_by_evaluating_not_existed_slots());
     if (skip) {
         LOG(INFO) << "HdfsOrcScanner: do_open. skip file for non existed slot conjuncts.";
         _should_skip_file = true;
         return Status::OK();
+    }
+
+    _row_position_slot = nullptr;
+    for (const auto* slot : _scanner_ctx->reserved_field_slots) {
+        if (slot->col_name() == formats::kIcebergRowPositionColumnName) {
+            _row_position_slot = slot;
+            // the scanner fills _pos itself, so it also evaluates the single-slot conjuncts on it
+            auto it = _scanner_ctx->conjuncts.by_slot.find(slot->id());
+            if (it != _scanner_ctx->conjuncts.by_slot.end()) {
+                _eval_conjunct_ctxs_by_materialized_slot.emplace(it->first, it->second);
+            }
+        }
     }
 
     int src_slot_index = 0;
@@ -452,6 +476,7 @@ Status HdfsOrcScanner::build_split_tasks(orc::Reader* reader, const std::vector<
     for (const auto& info : stripes) {
         auto ctx = std::make_unique<SplitContext>();
         ctx->footer = footer;
+        ctx->skip_rows_ctx = _skip_rows_ctx;
         ctx->split_start = info.offset();
         ctx->split_end = info.offset() + info.length();
         _scanner_ctx->split.split_tasks.emplace_back(std::move(ctx));
@@ -504,6 +529,20 @@ Status HdfsOrcScanner::do_open(RuntimeState* runtime_state) {
     // select stripes to read and resolve columns aganist this orc file.
     std::vector<DiskRange> stripes;
     RETURN_IF_ERROR(build_stripes(reader.get(), &stripes));
+    // resolved before the deletes are loaded: a conjunct on a column the file lacks may skip the whole file
+    RETURN_IF_ERROR(resolve_columns(reader.get()));
+    if (_should_skip_file) {
+        return Status::OK();
+    }
+    // a split task reuses the deletes of the task that split the file; the others build them before splitting,
+    // unless they read no stripe
+    if (_scanner_ctx->split_context != nullptr) {
+        auto* split_context = down_cast<const SplitContext*>(_scanner_ctx->split_context);
+        _skip_rows_ctx = split_context->skip_rows_ctx;
+    } else if (!stripes.empty()) {
+        RETURN_IF_ERROR(build_iceberg_delete_builder());
+        RETURN_IF_ERROR(build_paimon_delete_file_builder());
+    }
     RETURN_IF_ERROR(build_split_tasks(reader.get(), stripes));
     if (_scanner_ctx->split.split_tasks.size() > 0) {
         _scanner_ctx->split.has_split_tasks = true;
@@ -512,10 +551,6 @@ Status HdfsOrcScanner::do_open(RuntimeState* runtime_state) {
     }
 
     RETURN_IF_ERROR(build_io_ranges(orc_hdfs_file_stream, stripes));
-    RETURN_IF_ERROR(resolve_columns(reader.get()));
-    if (_should_skip_file) {
-        return Status::OK();
-    }
 
     // create orc chunk reader .
     _orc_reader = std::make_unique<OrcChunkReader>(runtime_state->chunk_size(), _src_slot_descriptors);
@@ -526,9 +561,12 @@ Status HdfsOrcScanner::do_open(RuntimeState* runtime_state) {
     _orc_reader->set_runtime_state(runtime_state);
     _orc_reader->set_current_file_name(_file->filename());
     RETURN_IF_ERROR(_orc_reader->set_timezone(_scanner_ctx->timezone));
-    _orc_reader->set_hive_column_names(&_scanner_ctx->hive_column_names);
+    _orc_reader->set_hive_column_names(column_names());
     _orc_reader->set_case_sensitive(_scanner_ctx->options.case_sensitive);
-    _orc_reader->set_use_orc_column_names(_scanner_ctx->options.orc_use_column_names);
+    _orc_reader->set_use_orc_column_names(use_orc_column_names());
+    if (!_iceberg_column_names.empty()) {
+        _orc_reader->set_iceberg_schema(_scanner_ctx->table_specific.iceberg_schema);
+    }
     // for hive table, we set this flag
     _orc_reader->set_invalid_as_null(true);
     if (config::enable_orc_late_materialization && _lazy_load_ctx.lazy_load_slots.size() != 0 &&
@@ -552,10 +590,6 @@ Status HdfsOrcScanner::do_open(RuntimeState* runtime_state) {
     }
     const OrcPredicates orc_predicates{&conjuncts, _scanner_ctx->runtime_filter_collector};
     RETURN_IF_ERROR(_orc_reader->init(std::move(reader), &orc_predicates));
-
-    // create iceberg delete builder at last
-    RETURN_IF_ERROR(build_iceberg_delete_builder());
-    RETURN_IF_ERROR(build_paimon_delete_file_builder());
     return Status::OK();
 }
 
@@ -628,6 +662,7 @@ StatusOr<size_t> HdfsOrcScanner::_do_get_next(ChunkPtr* chunk) {
         size_t read_num_values = 0;
         bool has_used_dict_filter = false;
         MutableColumnPtr row_delete_filter = BooleanColumn::create();
+        MutableColumnPtr row_positions;
         {
             SCOPED_RAW_TIMER(&_app_stats.column_read_ns);
             RETURN_IF_ERROR(_orc_reader->read_next(&position));
@@ -638,11 +673,22 @@ StatusOr<size_t> HdfsOrcScanner::_do_get_next(ChunkPtr* chunk) {
             }
             // read num values is how many rows actually read before doing dict filtering.
             read_num_values = position.num_values;
+            if (_row_position_slot != nullptr) {
+                row_positions =
+                        ColumnHelper::create_column(_row_position_slot->type(), _row_position_slot->is_nullable());
+                int64_t first_row = _orc_reader->current_row_number();
+                for (size_t i = 0; i < read_num_values; i++) {
+                    row_positions->append_datum(Datum(static_cast<int64_t>(first_row + i)));
+                }
+            }
             RETURN_IF_ERROR(_orc_reader->apply_dict_filter_eval_cache(_orc_row_reader_filter->_dict_filter_eval_cache,
                                                                       &_dict_filter));
             if (_orc_reader->get_cvb_size() != read_num_values) {
                 has_used_dict_filter = true;
                 row_delete_filter->filter(_dict_filter);
+                if (row_positions != nullptr) {
+                    row_positions->filter(_dict_filter);
+                }
             }
         }
 
@@ -661,6 +707,9 @@ StatusOr<size_t> HdfsOrcScanner::_do_get_next(ChunkPtr* chunk) {
                 }
                 RETURN_IF_ERROR(ret);
                 *chunk = std::move(ret.value());
+            }
+            if (row_positions != nullptr) {
+                ck->append_column(std::move(row_positions), _row_position_slot->id());
             }
 
             // we need to append none existed column before do eval, just for count(*) optimization
@@ -747,17 +796,16 @@ Status HdfsOrcScanner::do_init(RuntimeState* runtime_state, const HdfsScannerCon
 }
 
 void HdfsOrcScanner::do_update_counter(HdfsScannerProfile* profile) {
+    const std::string orcProfileSectionPrefix = "ORC";
+    RuntimeProfile* root_profile = profile->runtime_profile;
+    ADD_COUNTER(root_profile, orcProfileSectionPrefix, TUnit::NONE);
+    // the deletes are built only by the task that splits the file, not by its split tasks
+    do_update_iceberg_v2_counter(root_profile, orcProfileSectionPrefix);
     // if we have split tasks, we don't need to update counter
     // and we will update those counters in sub io tasks.
     if (has_split_tasks()) {
         return;
     }
-    const std::string orcProfileSectionPrefix = "ORC";
-
-    RuntimeProfile* root_profile = profile->runtime_profile;
-    ADD_COUNTER(root_profile, orcProfileSectionPrefix, TUnit::NONE);
-
-    do_update_iceberg_v2_counter(root_profile, orcProfileSectionPrefix);
 
     RuntimeProfile::Counter* total_stripe_size_counter = root_profile->add_child_counter(
             "TotalStripeSize", TUnit::BYTES, RuntimeProfile::Counter::create_strategy(TCounterAggregateType::SUM),

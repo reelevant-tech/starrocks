@@ -19,7 +19,11 @@
 
 #include <gtest/gtest.h>
 
+#include "common/config.h"
 #include "runtime/exec_env.h"
+#include "runtime/mem_tracker.h"
+#include "util/credential_mask.h"
+#include "util/defer_op.h"
 
 namespace starrocks {
 
@@ -40,6 +44,23 @@ TEST_F(DefaultPathHandlersTest, mem_tracker) {
     MemTrackerWebPageHandler::handle(mem_tracker, args, &output2);
     ASSERT_TRUE(output2.str().find("<tr><td>1</td><td>process</td><td>") == std::string::npos);
     ASSERT_TRUE(output2.str().find("<tr><td>3</td><td>tablet_metadata</td><td>metadata</td>") != std::string::npos);
+}
+
+TEST_F(DefaultPathHandlersTest, passthrough_is_rendered_once_outside_process_tree) {
+    WebPageHandler::ArgumentMap args;
+    auto* runtime_env = GlobalEnv::GetInstance();
+    auto* process = runtime_env->process_mem_tracker();
+    // The passthrough tracker only mirrors bytes the query trackers already count, so it must not be a
+    // real child of process (that would count them twice); the page appends it for diagnosis.
+    ASSERT_EQ(nullptr, runtime_env->passthrough_mem_tracker()->parent());
+
+    std::stringstream output;
+    MemTrackerWebPageHandler::handle(process, args, &output);
+    const std::string page = output.str();
+    const std::string cell = "<td>passthrough</td>";
+    const auto first = page.find(cell);
+    ASSERT_NE(std::string::npos, first);
+    EXPECT_EQ(std::string::npos, page.find(cell, first + cell.size()));
 }
 
 TEST_F(DefaultPathHandlersTest, jemalloc_stats_opts) {
@@ -66,5 +87,68 @@ TEST_F(DefaultPathHandlersTest, jemalloc_stats_opts) {
     // cannot honour.
     EXPECT_FALSE(parse_jemalloc_stats_opts("J").has_value());
     EXPECT_FALSE(parse_jemalloc_stats_opts("Jgmdablxeh").has_value());
+}
+
+TEST_F(DefaultPathHandlersTest, config_handler_masks_object_storage_credentials) {
+    std::string old_ak = config::object_storage_access_key_id;
+    std::string old_sk = config::object_storage_secret_access_key;
+    DeferOp restore([&]() {
+        config::object_storage_access_key_id = old_ak;
+        config::object_storage_secret_access_key = old_sk;
+    });
+
+    config::object_storage_access_key_id = "AKIDEXAMPLEACCESSKEY";
+    config::object_storage_secret_access_key = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+    WebPageHandler::ArgumentMap args;
+    std::stringstream output;
+    config_handler(args, &output);
+    const std::string page = output.str();
+
+    EXPECT_EQ(std::string::npos, page.find("AKIDEXAMPLEACCESSKEY"));
+    EXPECT_EQ(std::string::npos, page.find("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"));
+    const std::string mask(kCredentialMask);
+    EXPECT_NE(std::string::npos, page.find("\nobject_storage_access_key_id=" + mask + "\n"));
+    EXPECT_NE(std::string::npos, page.find("\nobject_storage_secret_access_key=" + mask + "\n"));
+    // Non-credential configs are still printed as is.
+    EXPECT_NE(std::string::npos, page.find("\nobject_storage_endpoint=" + config::object_storage_endpoint + "\n"));
+}
+
+TEST_F(DefaultPathHandlersTest, mem_tracker_with_non_numeric_upper_level) {
+    WebPageHandler::ArgumentMap args;
+    args["upper_level"] = "abc";
+    auto* mem_tracker = GlobalEnv::GetInstance()->process_mem_tracker();
+
+    std::stringstream output;
+    MemTrackerWebPageHandler::handle(mem_tracker, args, &output);
+
+    ASSERT_TRUE(output.str().find("Invalid upper_level") != std::string::npos);
+    // The page still renders, with the default two levels.
+    ASSERT_TRUE(output.str().find("<tr><td>1</td><td>process</td><td>") != std::string::npos);
+    ASSERT_TRUE(output.str().find("<tr><td>2</td><td>update</td>") != std::string::npos);
+}
+
+TEST_F(DefaultPathHandlersTest, mem_tracker_with_negative_upper_level) {
+    WebPageHandler::ArgumentMap args;
+    args["upper_level"] = "-1";
+    auto* mem_tracker = GlobalEnv::GetInstance()->process_mem_tracker();
+
+    std::stringstream output;
+    MemTrackerWebPageHandler::handle(mem_tracker, args, &output);
+
+    ASSERT_TRUE(output.str().find("Invalid upper_level") != std::string::npos);
+    ASSERT_TRUE(output.str().find("<tr><td>1</td><td>process</td><td>") != std::string::npos);
+    ASSERT_TRUE(output.str().find("<tr><td>2</td><td>update</td>") != std::string::npos);
+}
+
+TEST_F(DefaultPathHandlersTest, mem_tracker_does_not_echo_upper_level) {
+    WebPageHandler::ArgumentMap args;
+    args["upper_level"] = "<script>alert(1)</script>";
+    auto* mem_tracker = GlobalEnv::GetInstance()->process_mem_tracker();
+
+    std::stringstream output;
+    MemTrackerWebPageHandler::handle(mem_tracker, args, &output);
+
+    ASSERT_TRUE(output.str().find("Invalid upper_level") != std::string::npos);
+    ASSERT_TRUE(output.str().find("<script>") == std::string::npos);
 }
 } // namespace starrocks

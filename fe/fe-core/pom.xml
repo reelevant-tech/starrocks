@@ -26,7 +26,7 @@ under the License.
     <parent>
         <groupId>com.starrocks</groupId>
         <artifactId>starrocks-fe</artifactId>
-        <version>4.1</version>
+        <version>4.1.8</version>
         <relativePath>../pom.xml</relativePath>
     </parent>
 
@@ -205,6 +205,12 @@ under the License.
             <artifactId>guava</artifactId>
         </dependency>
 
+        <!-- https://mvnrepository.com/artifact/com.google.code.findbugs/jsr305 -->
+        <dependency>
+            <groupId>com.google.code.findbugs</groupId>
+            <artifactId>jsr305</artifactId>
+        </dependency>
+
         <!-- https://mvnrepository.com/artifact/com.fasterxml.jackson.core/jackson-core -->
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
@@ -279,9 +285,9 @@ under the License.
             <artifactId>commons-io</artifactId>
         </dependency>
 
-        <!-- https://mvnrepository.com/artifact/com.baidu/jprotobuf-rpc-core -->
+        <!-- https://mvnrepository.com/artifact/com.starrocks/jprotobuf-rpc-core -->
         <dependency>
-            <groupId>com.baidu</groupId>
+            <groupId>com.starrocks</groupId>
             <artifactId>jprotobuf-rpc-core</artifactId>
         </dependency>
 
@@ -295,6 +301,13 @@ under the License.
         <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <!-- for HangingTestWatchdog, a TestExecutionListener -->
+        <dependency>
+            <groupId>org.junit.platform</groupId>
+            <artifactId>junit-platform-launcher</artifactId>
             <scope>test</scope>
         </dependency>
 
@@ -851,6 +864,11 @@ under the License.
             <groupId>org.apache.ranger</groupId>
             <artifactId>ranger-audit-dest-solr</artifactId>
         </dependency>
+        <!-- ZooKeeper classes that solr-solrj needs on every Solr audit send; see fe/pom.xml. -->
+        <dependency>
+            <groupId>org.apache.zookeeper</groupId>
+            <artifactId>zookeeper</artifactId>
+        </dependency>
 
         <dependency>
             <groupId>io.airlift</groupId>
@@ -1170,11 +1188,15 @@ under the License.
                     <!-->not reuse forked jvm, so that each unit test will run in separate jvm. to avoid singleton confict<-->
                     <reuseForks>false</reuseForks>
 
+                    <!-- -XX:TieredStopAtLevel=1 lowers the default code cache to 48m. A planner-heavy test class can
+                         fill it, and once there is no room left for an adapter the forked JVM fails the build even
+                         though every test passed, so reserve 128m. -->
                     <argLine>
                         -javaagent:${settings.localRepository}/com/github/hazendaz/jmockit/jmockit/1.49.4/jmockit-1.49.4.jar
                         ${async.profiler.arg}
                         -Xmx4096m
                         -XX:TieredStopAtLevel=1 -XX:CICompilerCount=1 -XX:-BackgroundCompilation -XX:+UseSerialGC
+                        -XX:ReservedCodeCacheSize=128m
                         -Duser.timezone=Asia/Shanghai
                         -Djacoco-agent.destfile=${project.build.directory}/jacoco.exec
                     </argLine>
