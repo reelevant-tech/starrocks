@@ -450,12 +450,16 @@ public:
     METRICS_DEFINE_THREAD_POOL(replicate_snapshot);
     METRICS_DEFINE_THREAD_POOL(replicate_file);
     METRICS_DEFINE_THREAD_POOL(automatic_partition);
+    METRICS_DEFINE_THREAD_POOL(load_sink_close);
 
     METRIC_DEFINE_INT_COUNTER(exec_runtime_memory_size, MetricUnit::BYTES);
 
     // short circuit executor
     METRIC_DEFINE_INT_COUNTER(short_circuit_request_total, MetricUnit::REQUESTS);
     METRIC_DEFINE_INT_COUNTER(short_circuit_request_duration_us, MetricUnit::MICROSECONDS);
+
+    // Flat JSON compactions written as their chunks arrive instead of buffering the whole output segment.
+    METRIC_DEFINE_INT_COUNTER(flat_json_compaction_streaming_total, MetricUnit::OPERATIONS);
 
     // data cache metrics
     METRIC_DEFINE_INT_GAUGE(datacache_mem_quota_bytes, MetricUnit::BYTES);
@@ -481,6 +485,7 @@ public:
 
     MetricRegistry* metrics() { return &_metrics; }
     SystemMetrics* system_metrics() { return &_system_metrics; }
+    JVMMetrics* jvm_metrics() { return &_jvm_metrics; }
     TableMetricsManager* table_metrics_mgr() { return &_table_metrics_mgr; }
     TableMetricsPtr table_metrics(uint64_t table_id) { return _table_metrics_mgr.get_table_metrics(table_id); }
     pipeline::PipelineExecutorMetrics* get_pipeline_executor_metrics() { return &pipeline_executor_metrics; }

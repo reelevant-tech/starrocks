@@ -18,13 +18,16 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <ctime>
+#include <optional>
 #include <set>
 #include <vector>
 
 #include "common/config.h"
 #include "fs/fs.h"
 #include "json2pb/json_to_pb.h"
+#include "service/mem_hook.h"
 #include "storage/lake/fixed_location_provider.h"
 #include "storage/lake/join_path.h"
 #include "storage/lake/meta_file.h"
@@ -39,10 +42,56 @@
 #include "util/path_util.h"
 #include "util/uid_util.h"
 
+#if defined(ADDRESS_SANITIZER)
+#include <sanitizer/allocator_interface.h>
+#elif STARROCKS_ENABLE_JEMALLOC_MEM_HOOK
+#include "jemalloc/jemalloc.h"
+#endif
+
 namespace starrocks::lake {
+
+// Bytes allocated and not yet freed as the allocator reports them: process-wide under ASAN, the calling
+// thread's own when malloc goes through jemalloc. nullopt when the build offers neither.
+static std::optional<int64_t> allocated_bytes() {
+#if defined(ADDRESS_SANITIZER)
+    return static_cast<int64_t>(__sanitizer_get_current_allocated_bytes());
+#elif STARROCKS_ENABLE_JEMALLOC_MEM_HOOK
+    uint64_t allocated = 0;
+    uint64_t deallocated = 0;
+    size_t size = sizeof(uint64_t);
+    CHECK_EQ(0, je_mallctl("thread.allocated", &allocated, &size, nullptr, 0));
+    CHECK_EQ(0, je_mallctl("thread.deallocated", &deallocated, &size, nullptr, 0));
+    return static_cast<int64_t>(allocated - deallocated);
+#else
+    return std::nullopt;
+#endif
+}
 
 // Forward-declare internal helper exposed for testing (defined in vacuum.cpp).
 int64_t calculate_retry_delay(int64_t last_delay, int64_t base, int64_t max_retries);
+
+namespace {
+
+// Like Starlet, tablets have distinct virtual roots for the same partition's files. Symlinks below
+// let the local filesystem serve these aliases, while real_location() returns the shared object key.
+class StarletStyleLocationProvider final : public LocationProvider {
+public:
+    explicit StarletStyleLocationProvider(std::string partition_dir) : _partition_dir(std::move(partition_dir)) {}
+
+    std::string root_location(int64_t tablet_id) const override {
+        return join_path(_partition_dir, std::to_string(tablet_id));
+    }
+
+    StatusOr<std::string> real_location(const std::string& path) const override {
+        auto suffix = path.find('/', _partition_dir.size() + 1);
+        return suffix == std::string::npos ? _partition_dir : _partition_dir + path.substr(suffix);
+    }
+
+private:
+    const std::string _partition_dir;
+};
+
+} // namespace
 
 struct VacuumTestArg {
     int64_t min_batch_size;
@@ -58,12 +107,20 @@ public:
     }
 
     void TearDown() override {
+        remove_tablet_aliases();
         remove_test_dir_ignore_error();
         _tablet_mgr->prune_metacache();
     }
 
 protected:
     constexpr static const char* const kTestDir = "./lake_vacuum_test";
+
+    void remove_tablet_aliases() {
+        for (const auto& path : _tablet_aliases) {
+            (void)unlink(path.c_str());
+        }
+        _tablet_aliases.clear();
+    }
 
     void create_data_file(const std::string& name) {
         auto full_path = join_path(join_path(kTestDir, kSegmentDirectoryName), name);
@@ -95,7 +152,410 @@ protected:
         CHECK(json2pb::JsonToProtoMessage(json, message.get(), &error)) << error;
         return message;
     }
+
+    // Writes one bundle metadata file per version in [first_version, last_version], each holding
+    // |tablet_ids| with no rowsets.
+    void put_empty_bundles(const std::vector<int64_t>& tablet_ids, int64_t first_version, int64_t last_version) {
+        for (int64_t version = first_version; version <= last_version; version++) {
+            std::map<int64_t, TabletMetadataPB> tablet_metas;
+            for (auto tablet_id : tablet_ids) {
+                tablet_metas[tablet_id].set_id(tablet_id);
+                tablet_metas[tablet_id].set_version(version);
+            }
+            ASSERT_OK(_tablet_mgr->put_bundle_tablet_metadata(tablet_metas));
+        }
+    }
+
+    void use_starlet_style_locations(const std::vector<int64_t>& tablet_ids) {
+        auto provider = std::make_shared<StarletStyleLocationProvider>(kTestDir);
+        for (auto tablet_id : tablet_ids) {
+            ASSERT_EQ(0, symlink(".", provider->root_location(tablet_id).c_str()));
+            _tablet_aliases.push_back(provider->root_location(tablet_id));
+        }
+        _tablet_mgr->TEST_set_location_provider(std::move(provider));
+    }
+
+    void put_empty_metadata(const std::vector<int64_t>& tablet_ids, int64_t first_version, int64_t last_version) {
+        for (auto tablet_id : tablet_ids) {
+            for (auto version = first_version; version <= last_version; ++version) {
+                auto metadata = std::make_shared<TabletMetadataPB>();
+                metadata->set_id(tablet_id);
+                metadata->set_version(version);
+                metadata->set_commit_time(1000);
+                metadata->set_prev_garbage_version(version - 1);
+                ASSERT_OK(_tablet_mgr->put_tablet_metadata(metadata));
+            }
+        }
+    }
+
+    void put_cached_bundles(const std::vector<int64_t>& tablet_ids, int64_t first_version, int64_t last_version) {
+        for (auto version = first_version; version <= last_version; ++version) {
+            std::map<int64_t, TabletMetadataPB> metadatas;
+            for (auto tablet_id : tablet_ids) {
+                auto& metadata = metadatas[tablet_id];
+                metadata.set_id(tablet_id);
+                metadata.set_version(version);
+                metadata.set_commit_time(1000);
+                metadata.set_prev_garbage_version(version - 1);
+            }
+            ASSERT_OK(_tablet_mgr->put_bundle_tablet_metadata(metadatas));
+            for (auto tablet_id : tablet_ids) {
+                ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version, false));
+                ASSERT_OK(_tablet_mgr->cache_tablet_metadata(metadata));
+            }
+        }
+    }
+
+    std::vector<std::string> _tablet_aliases;
 };
+
+TEST_P(LakeVacuumTest, combined_txn_log_shares_cache_and_delete_evicts_it) {
+    use_starlet_style_locations({500, 501});
+    CombinedTxnLogPB combined;
+    for (auto tablet_id : {500, 501}) {
+        auto* log = combined.add_txn_logs();
+        log->set_tablet_id(tablet_id);
+        log->set_txn_id(100);
+        log->set_partition_id(10);
+    }
+    ASSERT_OK(_tablet_mgr->put_combined_txn_log(combined));
+    for (const auto& log : combined.txn_logs()) {
+        _tablet_mgr->metacache()->cache_txn_log(_tablet_mgr->txn_log_location(log.tablet_id(), log.txn_id()),
+                                                std::make_shared<TxnLogPB>(log));
+    }
+    auto path = _tablet_mgr->combined_txn_log_location(500, 100);
+    auto other_path = _tablet_mgr->combined_txn_log_location(501, 100);
+    ASSERT_NE(path, other_path);
+    ASSIGN_OR_ABORT(auto key, _tablet_mgr->location_provider()->real_location(path));
+    ASSIGN_OR_ABORT(auto other_key, _tablet_mgr->location_provider()->real_location(other_path));
+    ASSERT_EQ(key, other_key);
+    auto* cache = _tablet_mgr->metacache();
+
+    ASSERT_OK(_tablet_mgr->get_combined_txn_log(path, false));
+    ASSERT_EQ(nullptr, cache->lookup_combined_txn_log(key));
+    ASSIGN_OR_ABORT(auto first, _tablet_mgr->get_combined_txn_log(path));
+    ASSERT_EQ(first, cache->lookup_combined_txn_log(key));
+    EXPECT_EQ(nullptr, cache->lookup_combined_txn_log(path));
+    EXPECT_EQ(nullptr, cache->lookup_combined_txn_log(other_path));
+
+    // A storage read would now fail. Both aliases must still return the same cached object.
+    SyncPoint::GetInstance()->SetCallBack("ProtobufFileWithHeader::load::corruption", [](void* arg) {
+        *static_cast<Status*>(arg) = Status::IOError("unexpected storage read on cache hit");
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    ASSIGN_OR_ABORT(auto second, _tablet_mgr->get_combined_txn_log(path));
+    ASSIGN_OR_ABORT(auto other, _tablet_mgr->get_combined_txn_log(other_path));
+    EXPECT_EQ(first, second);
+    EXPECT_EQ(first, other);
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    SyncPoint::GetInstance()->DisableProcessing();
+
+    DeleteTxnLogRequest request;
+    DeleteTxnLogResponse response;
+    request.add_tablet_ids(501);
+    auto* info = request.add_txn_infos();
+    info->set_txn_id(100);
+    info->set_combined_txn_log(true);
+    delete_txn_log(_tablet_mgr.get(), request, &response);
+    ExecEnv::GetInstance()->delete_file_thread_pool()->wait();
+    EXPECT_FALSE(file_exist(combined_txn_log_filename(100)));
+    EXPECT_EQ(nullptr, cache->lookup_combined_txn_log(key));
+    EXPECT_EQ(nullptr, cache->lookup_combined_txn_log(path));
+    EXPECT_EQ(nullptr, cache->lookup_combined_txn_log(other_path));
+    EXPECT_EQ(nullptr, cache->lookup_txn_log(_tablet_mgr->txn_log_location(501, 100)));
+}
+
+TEST_P(LakeVacuumTest, vacuum_evicts_non_anchor_metadata) {
+    remove_tablet_aliases();
+    clear_and_init_test_dir();
+    _tablet_mgr->prune_metacache();
+    use_starlet_style_locations({500, 501});
+    put_empty_metadata({500, 501}, 1, 3);
+    for (auto tablet_id : {500, 501}) {
+        ASSERT_NE(nullptr, _tablet_mgr->metacache()->lookup_tablet_metadata(
+                                   _tablet_mgr->tablet_metadata_location(tablet_id, 1)));
+    }
+    VacuumRequest request;
+    VacuumResponse response;
+    request.set_partition_id(10);
+    request.set_min_retain_version(3);
+    request.set_grace_timestamp(2000);
+    request.add_retain_versions(2);
+    for (auto tablet_id : {500, 501}) {
+        auto* info = request.add_tablet_infos();
+        info->set_tablet_id(tablet_id);
+        info->set_min_version(1);
+    }
+    vacuum(_tablet_mgr.get(), request, &response);
+    ASSERT_EQ(0, response.status().status_code()) << response.status().DebugString();
+    for (auto tablet_id : {500, 501}) {
+        EXPECT_FALSE(file_exist(tablet_metadata_filename(tablet_id, 1)));
+        EXPECT_EQ(nullptr, _tablet_mgr->metacache()->lookup_tablet_metadata(
+                                   _tablet_mgr->tablet_metadata_location(tablet_id, 1)));
+        for (auto retained_version : {2, 3}) {
+            EXPECT_TRUE(file_exist(tablet_metadata_filename(tablet_id, retained_version)));
+            EXPECT_NE(nullptr, _tablet_mgr->metacache()->lookup_tablet_metadata(
+                                       _tablet_mgr->tablet_metadata_location(tablet_id, retained_version)));
+        }
+    }
+}
+
+TEST_P(LakeVacuumTest, vacuum_full_evicts_non_anchor_metadata) {
+    use_starlet_style_locations({500, 501});
+    put_empty_metadata({500, 501}, 1, 3);
+    VacuumFullRequest request;
+    VacuumFullResponse response;
+    request.set_partition_id(10);
+    request.set_tablet_id(500);
+    request.set_min_active_txn_id(1);
+    request.set_grace_timestamp(2000);
+    request.set_min_check_version(1);
+    request.set_max_check_version(3);
+    request.add_retain_versions(2);
+    vacuum_full(_tablet_mgr.get(), request, &response);
+    ASSERT_EQ(0, response.status().status_code()) << response.status().DebugString();
+    for (auto tablet_id : {500, 501}) {
+        EXPECT_FALSE(file_exist(tablet_metadata_filename(tablet_id, 1)));
+        EXPECT_EQ(nullptr, _tablet_mgr->metacache()->lookup_tablet_metadata(
+                                   _tablet_mgr->tablet_metadata_location(tablet_id, 1)));
+        for (auto retained_version : {2, 3}) {
+            EXPECT_TRUE(file_exist(tablet_metadata_filename(tablet_id, retained_version)));
+            EXPECT_NE(nullptr, _tablet_mgr->metacache()->lookup_tablet_metadata(
+                                       _tablet_mgr->tablet_metadata_location(tablet_id, retained_version)));
+        }
+    }
+}
+
+TEST_P(LakeVacuumTest, vacuum_evicts_bundled_metadata) {
+    remove_tablet_aliases();
+    clear_and_init_test_dir();
+    _tablet_mgr->prune_metacache();
+    use_starlet_style_locations({500, 501});
+    put_cached_bundles({500, 501}, 2, 4);
+    VacuumRequest request;
+    VacuumResponse response;
+    request.set_partition_id(10);
+    request.set_min_retain_version(4);
+    request.set_grace_timestamp(2000);
+    request.set_enable_file_bundling(true);
+    request.add_retain_versions(3);
+    for (auto tablet_id : {500, 501}) {
+        auto* info = request.add_tablet_infos();
+        info->set_tablet_id(tablet_id);
+        info->set_min_version(2);
+    }
+    vacuum(_tablet_mgr.get(), request, &response);
+    ASSERT_EQ(0, response.status().status_code()) << response.status().DebugString();
+    EXPECT_FALSE(file_exist(tablet_metadata_filename(0, 2)));
+    for (auto tablet_id : {500, 501}) {
+        EXPECT_EQ(nullptr, _tablet_mgr->metacache()->lookup_tablet_metadata(
+                                   _tablet_mgr->tablet_metadata_location(tablet_id, 2)));
+        for (auto version : {3, 4}) {
+            EXPECT_TRUE(file_exist(tablet_metadata_filename(0, version)));
+            EXPECT_NE(nullptr, _tablet_mgr->metacache()->lookup_tablet_metadata(
+                                       _tablet_mgr->tablet_metadata_location(tablet_id, version)));
+        }
+    }
+}
+
+TEST_P(LakeVacuumTest, vacuum_full_evicts_bundled_metadata) {
+    use_starlet_style_locations({500, 501});
+    put_cached_bundles({500, 501}, 2, 4);
+    VacuumFullRequest request;
+    VacuumFullResponse response;
+    request.set_partition_id(10);
+    request.set_tablet_id(500);
+    request.set_min_active_txn_id(1);
+    request.set_grace_timestamp(2000);
+    request.set_min_check_version(2);
+    request.set_max_check_version(4);
+    request.add_retain_versions(3);
+    vacuum_full(_tablet_mgr.get(), request, &response);
+    ASSERT_EQ(0, response.status().status_code()) << response.status().DebugString();
+    EXPECT_FALSE(file_exist(tablet_metadata_filename(0, 2)));
+    for (auto tablet_id : {500, 501}) {
+        EXPECT_EQ(nullptr, _tablet_mgr->metacache()->lookup_tablet_metadata(
+                                   _tablet_mgr->tablet_metadata_location(tablet_id, 2)));
+        for (auto version : {3, 4}) {
+            EXPECT_TRUE(file_exist(tablet_metadata_filename(0, version)));
+            EXPECT_NE(nullptr, _tablet_mgr->metacache()->lookup_tablet_metadata(
+                                       _tablet_mgr->tablet_metadata_location(tablet_id, version)));
+        }
+    }
+}
+
+TEST_P(LakeVacuumTest, delete_txn_log_evicts_both_request_formats) {
+    use_starlet_style_locations({500, 501});
+    for (bool use_txn_infos : {false, true}) {
+        SCOPED_TRACE(use_txn_infos);
+        DeleteTxnLogRequest request;
+        DeleteTxnLogResponse response;
+        for (auto tablet_id : {500, 501}) {
+            request.add_tablet_ids(tablet_id);
+            for (auto txn_id : {100, 101}) {
+                auto log = std::make_shared<TxnLogPB>();
+                log->set_tablet_id(tablet_id);
+                log->set_txn_id(txn_id);
+                ASSERT_OK(_tablet_mgr->put_txn_log(log));
+                ASSERT_NE(nullptr,
+                          _tablet_mgr->metacache()->lookup_txn_log(_tablet_mgr->txn_log_location(tablet_id, txn_id)));
+            }
+        }
+        if (use_txn_infos) {
+            request.add_txn_infos()->set_txn_id(100);
+        } else {
+            request.add_txn_ids(100);
+        }
+        delete_txn_log(_tablet_mgr.get(), request, &response);
+        ExecEnv::GetInstance()->delete_file_thread_pool()->wait();
+        for (auto tablet_id : {500, 501}) {
+            EXPECT_FALSE(file_exist(txn_log_filename(tablet_id, 100)));
+            EXPECT_EQ(nullptr, _tablet_mgr->metacache()->lookup_txn_log(_tablet_mgr->txn_log_location(tablet_id, 100)));
+            EXPECT_TRUE(file_exist(txn_log_filename(tablet_id, 101)));
+            EXPECT_NE(nullptr, _tablet_mgr->metacache()->lookup_txn_log(_tablet_mgr->txn_log_location(tablet_id, 101)));
+        }
+    }
+}
+
+TEST_P(LakeVacuumTest, delete_tablets_evicts_metadata_and_txn_logs) {
+    use_starlet_style_locations({500, 501});
+    put_empty_metadata({500, 501}, 1, 2);
+    CombinedTxnLogPB combined;
+    for (auto tablet_id : {500, 501}) {
+        auto log = std::make_shared<TxnLogPB>();
+        log->set_tablet_id(tablet_id);
+        log->set_txn_id(100);
+        log->set_partition_id(10);
+        ASSERT_OK(_tablet_mgr->put_txn_log(log));
+        ASSERT_OK(_tablet_mgr->put_txn_log(log, _tablet_mgr->txn_slog_location(tablet_id, 100)));
+        ASSERT_OK(_tablet_mgr->put_txn_log(log, _tablet_mgr->txn_vlog_location(tablet_id, 2)));
+        combined.add_txn_logs()->CopyFrom(*log);
+    }
+    ASSERT_OK(_tablet_mgr->put_combined_txn_log(combined));
+    // Combined writers cache individual tablet logs without creating individual log files.
+    for (auto& log : *combined.mutable_txn_logs()) {
+        log.set_txn_id(101);
+        _tablet_mgr->metacache()->cache_txn_log(_tablet_mgr->txn_log_location(log.tablet_id(), 101),
+                                                std::make_shared<TxnLogPB>(log));
+    }
+    ASSERT_OK(_tablet_mgr->put_combined_txn_log(combined));
+    auto combined_path = _tablet_mgr->combined_txn_log_location(500, 100);
+    ASSERT_OK(_tablet_mgr->get_combined_txn_log(combined_path));
+    ASSIGN_OR_ABORT(auto combined_key, _tablet_mgr->location_provider()->real_location(combined_path));
+
+    DeleteTabletRequest request;
+    DeleteTabletResponse response;
+    request.add_tablet_ids(500);
+    delete_tablets(_tablet_mgr.get(), request, &response);
+    ASSERT_EQ(0, response.status().status_code()) << response.status().DebugString();
+    // The combined log and tablet 501 must survive a partial drop.
+    EXPECT_TRUE(file_exist(combined_txn_log_filename(100)));
+    EXPECT_NE(nullptr, _tablet_mgr->metacache()->lookup_combined_txn_log(combined_key));
+    EXPECT_NE(nullptr, _tablet_mgr->get_latest_cached_tablet_metadata(501));
+    EXPECT_EQ(nullptr, _tablet_mgr->metacache()->lookup_txn_log(_tablet_mgr->txn_log_location(500, 101)));
+    EXPECT_NE(nullptr, _tablet_mgr->metacache()->lookup_txn_log(_tablet_mgr->txn_log_location(501, 101)));
+    EXPECT_EQ(nullptr, _tablet_mgr->get_latest_cached_tablet_metadata(500));
+    for (auto version : {1, 2}) {
+        EXPECT_EQ(nullptr, _tablet_mgr->metacache()->lookup_tablet_metadata(
+                                   _tablet_mgr->tablet_metadata_location(500, version)));
+    }
+    for (const auto& path : {_tablet_mgr->txn_log_location(500, 100), _tablet_mgr->txn_slog_location(500, 100),
+                             _tablet_mgr->txn_vlog_location(500, 2)}) {
+        EXPECT_EQ(nullptr, _tablet_mgr->metacache()->lookup_txn_log(path));
+        EXPECT_TRUE(FileSystem::Default()->path_exists(path).is_not_found());
+    }
+
+    request.add_tablet_ids(501);
+    response.Clear();
+    delete_tablets(_tablet_mgr.get(), request, &response);
+    ASSERT_EQ(0, response.status().status_code()) << response.status().DebugString();
+    EXPECT_FALSE(file_exist(combined_txn_log_filename(100)));
+    EXPECT_EQ(nullptr, _tablet_mgr->metacache()->lookup_combined_txn_log(combined_key));
+    EXPECT_EQ(nullptr, _tablet_mgr->get_latest_cached_tablet_metadata(501));
+    EXPECT_EQ(nullptr, _tablet_mgr->metacache()->lookup_txn_log(_tablet_mgr->txn_log_location(501, 101)));
+    for (auto version : {1, 2}) {
+        EXPECT_FALSE(file_exist(tablet_metadata_filename(501, version)));
+        EXPECT_EQ(nullptr, _tablet_mgr->metacache()->lookup_tablet_metadata(
+                                   _tablet_mgr->tablet_metadata_location(501, version)));
+    }
+    for (const auto& path : {_tablet_mgr->txn_log_location(501, 100), _tablet_mgr->txn_slog_location(501, 100),
+                             _tablet_mgr->txn_vlog_location(501, 2)}) {
+        EXPECT_EQ(nullptr, _tablet_mgr->metacache()->lookup_txn_log(path));
+        EXPECT_TRUE(FileSystem::Default()->path_exists(path).is_not_found());
+    }
+}
+
+TEST_P(LakeVacuumTest, delete_tablets_evicts_bundled_metadata) {
+    use_starlet_style_locations({500, 501});
+    put_empty_bundles({500, 501}, 2, 3);
+    for (auto tablet_id : {500, 501}) {
+        for (auto version : {2, 3}) {
+            ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version, false));
+            ASSERT_OK(_tablet_mgr->cache_tablet_metadata(metadata));
+        }
+        ASSERT_NE(nullptr, _tablet_mgr->get_latest_cached_tablet_metadata(tablet_id));
+    }
+    DeleteTabletRequest request;
+    DeleteTabletResponse response;
+    request.add_tablet_ids(500);
+    delete_tablets(_tablet_mgr.get(), request, &response);
+    ASSERT_EQ(0, response.status().status_code()) << response.status().DebugString();
+    for (auto version : {2, 3}) {
+        EXPECT_TRUE(file_exist(tablet_metadata_filename(0, version)));
+        EXPECT_EQ(nullptr, _tablet_mgr->metacache()->lookup_tablet_metadata(
+                                   _tablet_mgr->tablet_metadata_location(500, version)));
+        EXPECT_NE(nullptr, _tablet_mgr->metacache()->lookup_tablet_metadata(
+                                   _tablet_mgr->tablet_metadata_location(501, version)));
+    }
+    EXPECT_EQ(nullptr, _tablet_mgr->get_latest_cached_tablet_metadata(500));
+    EXPECT_NE(nullptr, _tablet_mgr->get_latest_cached_tablet_metadata(501));
+
+    request.add_tablet_ids(501);
+    response.Clear();
+    delete_tablets(_tablet_mgr.get(), request, &response);
+    ASSERT_EQ(0, response.status().status_code()) << response.status().DebugString();
+    for (auto version : {2, 3}) {
+        EXPECT_FALSE(file_exist(tablet_metadata_filename(0, version)));
+        EXPECT_EQ(nullptr, _tablet_mgr->metacache()->lookup_tablet_metadata(
+                                   _tablet_mgr->tablet_metadata_location(501, version)));
+    }
+    EXPECT_EQ(nullptr, _tablet_mgr->get_latest_cached_tablet_metadata(501));
+}
+
+TEST_P(LakeVacuumTest, delete_tablets_evicts_bundled_metadata_after_partial_failure) {
+    use_starlet_style_locations({500, 501});
+    put_cached_bundles({500, 501}, 2, 3);
+    auto old_batch_size = config::lake_vacuum_min_batch_delete_size;
+    config::lake_vacuum_min_batch_delete_size = 1;
+    int attempts = 0;
+    SyncPoint::GetInstance()->SetCallBack("PosixFileSystem::delete_file", [&](void* arg) {
+        if (attempts++ > 0) {
+            *static_cast<Status*>(arg) = Status::IOError("injected failure after first bundle deletion");
+        }
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp restore([&] {
+        config::lake_vacuum_min_batch_delete_size = old_batch_size;
+        SyncPoint::GetInstance()->ClearCallBack("PosixFileSystem::delete_file");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+
+    DeleteTabletRequest request;
+    DeleteTabletResponse response;
+    request.add_tablet_ids(500);
+    request.add_tablet_ids(501);
+    delete_tablets(_tablet_mgr.get(), request, &response);
+    ASSERT_NE(0, response.status().status_code());
+    EXPECT_FALSE(file_exist(tablet_metadata_filename(0, 2)));
+    EXPECT_TRUE(file_exist(tablet_metadata_filename(0, 3)));
+    for (auto tablet_id : {500, 501}) {
+        EXPECT_EQ(nullptr, _tablet_mgr->get_latest_cached_tablet_metadata(tablet_id));
+        for (auto version : {2, 3}) {
+            EXPECT_EQ(nullptr, _tablet_mgr->metacache()->lookup_tablet_metadata(
+                                       _tablet_mgr->tablet_metadata_location(tablet_id, version)));
+        }
+    }
+}
 
 // NOLINTNEXTLINE
 TEST_P(LakeVacuumTest, test_vacuum_1) {
@@ -1899,6 +2359,226 @@ TEST_P(LakeVacuumTest, test_delete_tablets_bundle_metadata_files) {
     }
 }
 
+// A drop request can carry every tablet a reshard replaced in a partition, and the partition can keep as
+// many bundle versions: what delete_tablets() holds must grow with their sum, not their product.
+// NOLINTNEXTLINE
+TEST_P(LakeVacuumTest, test_delete_tablets_bundle_state_memory_is_linear) {
+    if (!allocated_bytes().has_value()) {
+        GTEST_SKIP() << "this build exposes no allocator statistics";
+    }
+    put_empty_bundles({700, 701}, 2, 76);
+
+    DeleteTabletRequest request;
+    request.add_tablet_ids(701);
+    // Tablets found in no metadata file, like replaced tablets whose history vacuum has reclaimed.
+    for (int64_t i = 0; i < 20000; i++) {
+        request.add_tablet_ids(800000 + i);
+    }
+
+    int64_t max_growth = 0;
+    int samples = 0;
+    const int64_t baseline = *allocated_bytes();
+    SyncPoint::GetInstance()->SetCallBack("TabletManager::get_single_tablet_metadata", [&](void*) {
+        max_growth = std::max(max_growth, *allocated_bytes() - baseline);
+        samples++;
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer([]() {
+        SyncPoint::GetInstance()->ClearCallBack("TabletManager::get_single_tablet_metadata");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+
+    DeleteTabletResponse response;
+    delete_tablets(_tablet_mgr.get(), request, &response);
+    ASSERT_EQ(0, response.status().status_code()) << response.status().error_msgs(0);
+    ASSERT_GT(samples, 0);
+    // One map node per (tablet, bundle version) would hold 20001 * 75 * 48 bytes, about 72 MB, here.
+    EXPECT_LT(max_growth, 8L << 20);
+}
+
+// A tablet a reshard replaced is not in the newest bundle, so reading it there can only return NotFound.
+// NOLINTNEXTLINE
+TEST_P(LakeVacuumTest, test_delete_tablets_skips_tablets_absent_from_newest_bundle) {
+    put_empty_bundles({700, 701}, 2, 4);
+
+    DeleteTabletRequest request;
+    request.add_tablet_ids(701);
+    for (int64_t i = 0; i < 50; i++) {
+        request.add_tablet_ids(800000 + i);
+    }
+
+    int bundle_reads = 0;
+    SyncPoint::GetInstance()->SetCallBack("TabletManager::get_single_tablet_metadata", [&](void*) { bundle_reads++; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer([]() {
+        SyncPoint::GetInstance()->ClearCallBack("TabletManager::get_single_tablet_metadata");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+
+    DeleteTabletResponse response;
+    delete_tablets(_tablet_mgr.get(), request, &response);
+    ASSERT_EQ(0, response.status().status_code()) << response.status().error_msgs(0);
+    // Only tablet 701, which the newest bundle still holds, is read.
+    EXPECT_EQ(1, bundle_reads);
+    // Tablet 700 is alive, so every bundle stays.
+    EXPECT_TRUE(file_exist(tablet_metadata_filename(0, 2)));
+    EXPECT_TRUE(file_exist(tablet_metadata_filename(0, 3)));
+    EXPECT_TRUE(file_exist(tablet_metadata_filename(0, 4)));
+}
+
+// NOLINTNEXTLINE
+TEST_P(LakeVacuumTest, test_delete_tablets_deletes_each_bundle_file_once) {
+    put_empty_bundles({900, 901, 902}, 2, 4);
+
+    std::atomic<int> deletes{0};
+    SyncPoint::GetInstance()->SetCallBack("PosixFileSystem::delete_file", [&](void*) { deletes++; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer([]() {
+        SyncPoint::GetInstance()->ClearCallBack("PosixFileSystem::delete_file");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+
+    DeleteTabletRequest request;
+    request.add_tablet_ids(900);
+    request.add_tablet_ids(901);
+    request.add_tablet_ids(902);
+    DeleteTabletResponse response;
+    delete_tablets(_tablet_mgr.get(), request, &response);
+    ASSERT_EQ(0, response.status().status_code()) << response.status().error_msgs(0);
+    EXPECT_FALSE(file_exist(tablet_metadata_filename(0, 2)));
+    EXPECT_FALSE(file_exist(tablet_metadata_filename(0, 3)));
+    EXPECT_FALSE(file_exist(tablet_metadata_filename(0, 4)));
+    // The tablets own nothing else, so the three bundle files are the only deletions.
+    EXPECT_EQ(3, deletes.load());
+}
+
+// When a version has both a tablet's own metadata file and a bundle file, the bundle's state decides. Here
+// the bundle holds only the dropped tablet, so its shared files may go, and the tablet's own file stays.
+// NOLINTNEXTLINE
+TEST_P(LakeVacuumTest, test_delete_tablets_bundle_state_overrides_tablet_file_at_same_version) {
+    const std::string shared_segment = "0000000000f259e4_22222222-2222-2222-2222-2222222222a1.dat";
+    const std::string private_segment = "0000000000f259e4_22222222-2222-2222-2222-2222222222a2.dat";
+    create_data_file(shared_segment);
+    create_data_file(private_segment);
+
+    auto metadata = json_to_pb<TabletMetadataPB>(R"DEL(
+        {
+            "id": 600,
+            "version": 3,
+            "rowsets": [
+                {
+                    "data_size": 8,
+                    "segment_metas": [
+                        {"filename": "0000000000f259e4_22222222-2222-2222-2222-2222222222a1.dat", "shared": true},
+                        {"filename": "0000000000f259e4_22222222-2222-2222-2222-2222222222a2.dat"}
+                    ]
+                }
+            ]
+        }
+        )DEL");
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(metadata));
+    std::map<int64_t, TabletMetadataPB> bundle;
+    bundle[600] = *metadata;
+    ASSERT_OK(_tablet_mgr->put_bundle_tablet_metadata(bundle));
+
+    DeleteTabletRequest request;
+    request.add_tablet_ids(600);
+    DeleteTabletResponse response;
+    delete_tablets(_tablet_mgr.get(), request, &response);
+    ASSERT_EQ(0, response.status().status_code()) << response.status().error_msgs(0);
+    EXPECT_FALSE(file_exist(shared_segment));
+    EXPECT_FALSE(file_exist(private_segment));
+    EXPECT_FALSE(file_exist(tablet_metadata_filename(0, 3)));
+    EXPECT_TRUE(file_exist(tablet_metadata_filename(600, 3)));
+}
+
+// A tablet absent from the newest bundle is still walked when the metacache answers for it at that version.
+// NOLINTNEXTLINE
+TEST_P(LakeVacuumTest, test_delete_tablets_reads_cached_metadata_of_tablet_absent_from_newest_bundle) {
+    const std::string segment = "0000000000f259e4_33333333-3333-3333-3333-3333333333b1.dat";
+    create_data_file(segment);
+    put_empty_bundles({700, 701, 702}, 2, 3);
+    put_empty_bundles({700, 702}, 4, 4);
+    auto cached = json_to_pb<TabletMetadataPB>(R"DEL(
+        {
+            "id": 701,
+            "version": 4,
+            "rowsets": [
+                {
+                    "data_size": 4,
+                    "segment_metas": [{"filename": "0000000000f259e4_33333333-3333-3333-3333-3333333333b1.dat"}]
+                }
+            ]
+        }
+        )DEL");
+    _tablet_mgr->metacache()->cache_tablet_metadata(_tablet_mgr->tablet_metadata_location(701, 4), cached);
+
+    DeleteTabletRequest request;
+    request.add_tablet_ids(701);
+    request.add_tablet_ids(702);
+    DeleteTabletResponse response;
+    delete_tablets(_tablet_mgr.get(), request, &response);
+    ASSERT_EQ(0, response.status().status_code()) << response.status().error_msgs(0);
+    EXPECT_FALSE(file_exist(segment));
+}
+
+// A version the walk reaches but that no listing recorded can only come from a stale metacache entry. Its
+// state is unknown, so the shared files it lists stay.
+// NOLINTNEXTLINE
+TEST_P(LakeVacuumTest, test_delete_tablets_unknown_version_keeps_shared_files) {
+    const std::string shared_v3 = "0000000000f259e4_44444444-4444-4444-4444-4444444444c1.dat";
+    const std::string shared_v5 = "0000000000f259e4_44444444-4444-4444-4444-4444444444c2.dat";
+    create_data_file(shared_v3);
+    create_data_file(shared_v5);
+
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(json_to_pb<TabletMetadataPB>(R"DEL(
+        {
+            "id": 600,
+            "version": 2
+        }
+        )DEL")));
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(json_to_pb<TabletMetadataPB>(R"DEL(
+        {
+            "id": 600,
+            "version": 5,
+            "prev_garbage_version": 3,
+            "compaction_inputs": [
+                {
+                    "data_size": 4,
+                    "segment_metas": [
+                        {"filename": "0000000000f259e4_44444444-4444-4444-4444-4444444444c2.dat", "shared": true}
+                    ]
+                }
+            ]
+        }
+        )DEL")));
+    auto cached_v3 = json_to_pb<TabletMetadataPB>(R"DEL(
+        {
+            "id": 600,
+            "version": 3,
+            "compaction_inputs": [
+                {
+                    "data_size": 4,
+                    "segment_metas": [
+                        {"filename": "0000000000f259e4_44444444-4444-4444-4444-4444444444c1.dat", "shared": true}
+                    ]
+                }
+            ]
+        }
+        )DEL");
+    _tablet_mgr->metacache()->cache_tablet_metadata(_tablet_mgr->tablet_metadata_location(600, 3), cached_v3);
+
+    DeleteTabletRequest request;
+    request.add_tablet_ids(600);
+    DeleteTabletResponse response;
+    delete_tablets(_tablet_mgr.get(), request, &response);
+    ASSERT_EQ(0, response.status().status_code()) << response.status().error_msgs(0);
+    EXPECT_TRUE(file_exist(shared_v3));
+    EXPECT_TRUE(file_exist(shared_v5));
+    EXPECT_FALSE(file_exist(tablet_metadata_filename(600, 2)));
+    EXPECT_FALSE(file_exist(tablet_metadata_filename(600, 5)));
+}
+
 // NOLINTNEXTLINE
 TEST_P(LakeVacuumTest, test_delete_tablets_shared_metadata_files) {
     const std::string shared_segment = "0000000000f159e4_11111111-1111-1111-1111-1111111111a1.dat";
@@ -2037,6 +2717,104 @@ TEST_P(LakeVacuumTest, test_delete_tablets_shared_metadata_files) {
         EXPECT_FALSE(file_exist(shared_segment));
         EXPECT_FALSE(file_exist(shared_delvec));
         EXPECT_FALSE(file_exist(shared_sstable));
+    }
+}
+
+// Deciding whether a bundle file goes with the deleted tablets reads its footer, which may come from a
+// read that mixed locally cached blocks of two writes while the object itself is intact. The drop hook
+// stands in for the cache drop: restoring the intact bundle proves the footer was read again, and
+// leaving the damage in place proves nothing is deleted on a bundle that stays bad.
+// NOLINTNEXTLINE
+TEST_P(LakeVacuumTest, test_delete_tablets_rereads_corrupted_bundle) {
+    ConfigResetGuard<bool> checksum_guard(&config::lake_enable_protobuf_file_checksum, true);
+    ConfigResetGuard<bool> clear_cache_guard(&config::lake_clear_corrupted_cache_meta, true);
+
+    const std::string segment = "0000000000f259e4_22222222-2222-2222-2222-2222222222a1.dat";
+    create_data_file(segment);
+    auto t720_v2 = json_to_pb<TabletMetadataPB>(R"DEL(
+        {
+            "id": 720,
+            "version": 2,
+            "rowsets": [
+                {
+                    "data_size": 4096,
+                    "segment_metas": [
+                        {
+                            "filename": "0000000000f259e4_22222222-2222-2222-2222-2222222222a1.dat"
+                        }
+                    ]
+                }
+            ]
+        }
+        )DEL");
+    std::map<int64_t, TabletMetadataPB> tablet_metas_v2;
+    tablet_metas_v2[720] = *t720_v2;
+    ASSERT_OK(_tablet_mgr->put_bundle_tablet_metadata(tablet_metas_v2));
+
+    auto fs = FileSystem::Default();
+    auto bundle_path = _tablet_mgr->bundle_tablet_metadata_location(720, 2);
+    auto overwrite = [&](const std::string& content) {
+        ASSERT_OK(fs->delete_file(bundle_path));
+        ASSIGN_OR_ABORT(auto wf, fs->new_writable_file(bundle_path));
+        ASSERT_OK(wf->append(content));
+        ASSERT_OK(wf->close());
+    };
+    ASSIGN_OR_ABORT(auto rf, fs->new_random_access_file(bundle_path));
+    ASSIGN_OR_ABORT(auto intact_content, rf->read_all());
+    // The footer ends with [crc32][size]; flipping a byte of the stored crc fails the footer check.
+    std::string mixed_content = intact_content;
+    mixed_content[mixed_content.size() - sizeof(uint64_t) - sizeof(uint32_t)] ^= 0xFF;
+
+    bool restore_on_drop = true;
+    int cache_drops = 0;
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp clear_sync_point([]() {
+        SyncPoint::GetInstance()->ClearCallBack("TabletManager::corrupted_tablet_meta_handler");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    SyncPoint::GetInstance()->SetCallBack("TabletManager::corrupted_tablet_meta_handler", [&](void* arg) {
+        ++cache_drops;
+        if (restore_on_drop) {
+            overwrite(intact_content);
+        }
+        *(Status*)arg = Status::OK();
+    });
+    auto delete_tablet_720 = [&]() {
+        DeleteTabletRequest request;
+        DeleteTabletResponse response;
+        request.add_tablet_ids(720);
+        delete_tablets(_tablet_mgr.get(), request, &response);
+        EXPECT_TRUE(response.has_status());
+        return response.status().status_code();
+    };
+
+    {
+        // With lake_clear_corrupted_cache_meta off there is no cache drop and therefore no second read.
+        config::lake_clear_corrupted_cache_meta = false;
+        overwrite(mixed_content);
+        EXPECT_NE(0, delete_tablet_720());
+        EXPECT_EQ(0, cache_drops);
+        EXPECT_TRUE(file_exist(tablet_metadata_filename(0, 2)));
+        EXPECT_TRUE(file_exist(segment));
+    }
+    {
+        // The damage is still there after the drop, so the second read fails and nothing is deleted.
+        config::lake_clear_corrupted_cache_meta = true;
+        restore_on_drop = false;
+        cache_drops = 0;
+        EXPECT_NE(0, delete_tablet_720());
+        EXPECT_EQ(1, cache_drops);
+        EXPECT_TRUE(file_exist(tablet_metadata_filename(0, 2)));
+        EXPECT_TRUE(file_exist(segment));
+    }
+    {
+        // The damage is gone after the drop, so the second read succeeds and the tablet's files go.
+        restore_on_drop = true;
+        cache_drops = 0;
+        EXPECT_EQ(0, delete_tablet_720());
+        EXPECT_EQ(1, cache_drops);
+        EXPECT_FALSE(file_exist(tablet_metadata_filename(0, 2)));
+        EXPECT_FALSE(file_exist(segment));
     }
 }
 

@@ -1420,8 +1420,9 @@ public class OlapTable extends Table {
 
             removePartitionFromInnerState(partition);
         } else {
-            // if `partitionRetentionPeriod` is not valid, fallback to drop partition forcefully
-            dropPartition(dbId, partitionName, true);
+            // if `partitionRetentionPeriod` is not valid, fallback to drop partition forcefully.
+            // Call the private variant: MaterializedView overrides the public one to call back here.
+            dropPartition(dbId, partitionName, true, false);
         }
     }
 
@@ -2298,6 +2299,16 @@ public class OlapTable extends Table {
         return tableProperty != null && tableProperty.isSetEnableStatisticCollectOnFirstLoad();
     }
 
+    public boolean enableStatisticAutoCollect() {
+        return tableProperty == null || tableProperty.enableStatisticAutoCollect();
+    }
+
+    public void setEnableStatisticAutoCollect(boolean enable) {
+        tableProperty.modifyTableProperties(PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_AUTO_COLLECT,
+                Boolean.toString(enable));
+        tableProperty.buildEnableStatisticAutoCollect();
+    }
+
     public void setEnableStatisticCollectOnFirstLoad(boolean enable) {
         tableProperty.modifyTableProperties(PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_COLLECT_ON_FIRST_LOAD,
                 Boolean.valueOf(enable).toString());
@@ -2431,7 +2442,12 @@ public class OlapTable extends Table {
     }
 
     public void setHasDelete() {
-        tableProperty.setHasDelete(true);
+        if (!hasDelete()) {
+            tableProperty.setHasDelete(true);
+            // Query copies retain the old flag but share physical partitions. Invalidate those
+            // plans before a DELETE visible version can be published on the shared partitions.
+            lastSchemaUpdateTime.set(System.nanoTime());
+        }
     }
 
     public void setDataCachePartitionDuration(PeriodDuration duration) {
@@ -3086,6 +3102,10 @@ public class OlapTable extends Table {
         if (isSetEnableStatisticCollectOnFirstLoad()) {
             properties.put(PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_COLLECT_ON_FIRST_LOAD,
                     Boolean.toString(enableStatisticCollectOnFirstLoad()));
+        }
+
+        if (!enableStatisticAutoCollect()) {
+            properties.put(PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_AUTO_COLLECT, "false");
         }
 
         // base compaction forbidden time ranges

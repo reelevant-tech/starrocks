@@ -13,7 +13,7 @@ description: "Alphabetical i - p"
 - [异步物化视图指标](../metrics-materialized_view.md)
 - [存算分离仪表盘指标和 Starlet 仪表盘指标](../metrics-shared-data.md)
 
-有关如何为 StarRocks 集群构建监控服务的更多信息，请参阅 [监控与告警](../monitoring.md)。
+有关如何为 StarRocks 集群构建监控服务的更多信息，请参阅 [监控与告警](../prometheus_grafana.md)。
 
 :::
 
@@ -210,6 +210,55 @@ description: "Alphabetical i - p"
 - 单位：字节
 - 描述：JIT 编译函数缓存使用的内存。
 
+## `jvm_heap_size_bytes`
+
+- 单位：字节
+- 类型：瞬时值
+- 标签：`type`（`used`、`committed` 或 `max`）
+- 描述：BE 进程内嵌 JVM 的堆内存。`used` 为对象占用的内存，`committed` 为 JVM 已向操作系统申请的内存，`max` 为堆内存上限。FE 节点也会为自身的 JVM 导出同名指标，此处描述的是 BE 指标。
+  - 仅当 BE 配置项 `enable_jvm_metrics` 为 `true`（默认值）且 BE 启动时设置了环境变量 `JAVA_HOME` 时，才会导出 BE JVM 指标（本节中所有 `jvm_*_size_bytes` 指标）。
+  - BE 不会为了采集这些指标而启动 JVM。在 BE 进程中创建 JVM 之前（例如访问 HDFS、使用基于 JNI 的 Scanner 或 Java UDF），所有取值均为 `0`。
+  - 当 BE 配置项 `enable_metric_calculator` 为 `true`（默认值）时，每 15 秒刷新一次取值；否则在拉取指标时刷新。
+  - 当 `enable_jvm_memory_tracker` 为 `true`（默认值）时，已提交的堆内存和非堆内存还会计入 BE 的 `jvm` 内存追踪器（MemTracker）。
+
+## `jvm_non_heap_size_bytes`
+
+- 单位：字节
+- 类型：瞬时值
+- 标签：`type`（`used` 或 `committed`）
+- 描述：BE 进程内嵌 JVM 的非堆内存，例如 Metaspace 和 Code Cache。不导出 `max` 取值。BE JVM 指标的导出条件参见 [`jvm_heap_size_bytes`](#jvm_heap_size_bytes)。
+
+## `jvm_old_size_bytes`
+
+- 单位：字节
+- 类型：瞬时值
+- 标签：`type`（`used`、`committed`、`max`、`peak_used` 或 `peak_max`）
+- 描述：BE 进程内嵌 JVM 的老年代内存池。各 `type` 的含义及支持的垃圾回收器参见 [`jvm_young_size_bytes`](#jvm_young_size_bytes)。
+
+## `jvm_perm_size_bytes`
+
+- 单位：字节
+- 类型：瞬时值
+- 标签：`type`（`used`、`committed`、`max`、`peak_used` 或 `peak_max`）
+- 描述：BE 进程内嵌 JVM 的 Metaspace（Java 7 及更早版本中为永久代）。除非设置了 JVM 参数 `-XX:MaxMetaspaceSize`，Metaspace 没有确定的上限，因此 `max` 和 `peak_max` 通常为 `-1`。各 `type` 的含义参见 [`jvm_young_size_bytes`](#jvm_young_size_bytes)。
+
+## `jvm_survivor_size_bytes`
+
+- 单位：字节
+- 类型：瞬时值
+- 标签：`type`（`used`、`committed`、`max`、`peak_used` 或 `peak_max`）
+- 描述：BE 进程内嵌 JVM 的 Survivor 区内存池。使用默认的 G1 回收器时，`max` 和 `peak_max` 为 `-1`。各 `type` 的含义及支持的垃圾回收器参见 [`jvm_young_size_bytes`](#jvm_young_size_bytes)。
+
+## `jvm_young_size_bytes`
+
+- 单位：字节
+- 类型：瞬时值
+- 标签：`type`（`used`、`committed`、`max`、`peak_used` 或 `peak_max`）
+- 描述：BE 进程内嵌 JVM 的新生代（Eden 区）内存池。使用默认的 G1 回收器时，`max` 和 `peak_max` 为 `-1`。BE JVM 指标的导出条件参见 [`jvm_heap_size_bytes`](#jvm_heap_size_bytes)。
+  - `used`、`committed` 和 `max` 为内存池的当前使用情况。`peak_used` 和 `peak_max` 来自 JVM 为该内存池记录的峰值使用情况（`MemoryPoolMXBean.getPeakUsage()`）：`peak_used` 为 `used` 的最大值，`peak_max` 为该峰值记录中的 `max` 字段。`peak_max` 并不是单独统计的 `max` 历史最大值，因此监控内存池容量时请使用 `max`，而不是 `peak_max`。峰值记录从 JVM 启动或上一次重置时开始统计。BE 不会重置峰值记录，因此只有 BE 重启时才会重置。
+  - `max` 或 `peak_max` 为 `-1` 表示该内存池没有确定的上限，并不表示出错。
+  - `jvm_young_size_bytes`、`jvm_survivor_size_bytes` 和 `jvm_old_size_bytes` 按照内存池名称匹配，因此仅在 JVM 使用 Serial、Parallel、CMS 或 G1 垃圾回收器时才有取值。使用 ZGC 或 Shenandoah 时，这些指标保持为 `0`。`jvm_heap_size_bytes` 和 `jvm_non_heap_size_bytes` 不受影响。
+
 ## `lake_compaction_failed`
 
 - 单位：计数
@@ -277,6 +326,48 @@ description: "Alphabetical i - p"
 
 - 单位：计数
 - 描述：RPC 线程池的当前大小，用于处理 Routine Load 和通过表函数加载。默认值为 10，最大值为 1000。此值根据线程池的使用情况动态调整。
+
+## `load_sink_close_active_threads`
+
+- 单位：计数
+- 类型：瞬时值
+- 描述：导入 Sink 关闭线程池中正在执行的关闭操作数。存算分离集群下，每个关闭操作会向对象存储写入一次导入的合并事务日志。
+
+## `load_sink_close_execute_time_ns_total`
+
+- 单位：纳秒
+- 类型：累积
+- 描述：已完成的导入 Sink 关闭任务的累计执行时间，包含关闭过程中的等待和对象存储写入耗时。在每个任务结束时更新。
+
+## `load_sink_close_executed_tasks_total`
+
+- 单位：计数
+- 类型：累积
+- 描述：线程池已完成的导入 Sink 关闭任务数，包含返回错误的关闭任务。
+
+## `load_sink_close_pending_time_ns_total`
+
+- 单位：纳秒
+- 类型：累积
+- 描述：已完成的导入 Sink 关闭任务在线程池队列中等待的累计时间。在每个任务结束时更新，尚未包含当前仍在排队的任务。
+
+## `load_sink_close_queue_count`
+
+- 单位：计数
+- 类型：瞬时值
+- 描述：在导入 Sink 关闭线程池队列中等待的关闭操作数。该值持续增长，说明对象存储写入跟不上导入结束的速度。
+
+## `load_sink_close_running_threads`
+
+- 单位：计数
+- 类型：瞬时值
+- 描述：导入 Sink 关闭线程池中的线程数。
+
+## `load_sink_close_threadpool_size`
+
+- 单位：计数
+- 类型：瞬时值
+- 描述：导入 Sink 关闭线程池的最大线程数，由 `load_sink_close_thread_pool_num_max` 设置。
 
 ## `local_column_pool_bytes (Deprecated)`
 
@@ -496,10 +587,27 @@ description: "Alphabetical i - p"
 - 单位：计数
 - 描述：BE 中管道执行器驱动程序调度的累计次数。
 
+## `pipe_drivers`
+
+- 单位：计数
+- 描述：BE 准入控制当前预留的逻辑 driver 配额。包含 fragment 实例化 driver 和 operator 期间持有的配额，以及实例化后尚未释放的配额。该值遵循逻辑 DOP 计数规则（包括 colocate 执行组），并非已实例化的 driver 对象数或运行线程数。配额释放时（包括准备失败或 fragment 完成时），该值随之减少。
+
 ## `pipe_poller_block_queue_len`
 
 - 单位：计数
 - 描述：管道引擎中 PipelineDriverPoller 的阻塞队列当前长度。
+
+## `pipe_poller_max_driver_check`
+
+- 单位：微秒
+- 类型：汇总
+- 描述：PipelineDriverPoller 每轮轮询中耗时最长的单个 Driver 检查所用的时间。该值偏大，说明某个阻塞 Driver 的检查拖慢了整轮轮询。
+
+## `pipe_poller_pass`
+
+- 单位：微秒
+- 类型：汇总
+- 描述：PipelineDriverPoller 检查一遍所有阻塞 Driver 所用的时间。每个执行器集合只有一个 Poller 线程，一轮耗时过长会推迟所有等待该线程检查的 Driver。最近窗口内的最大值见 `pipe_poller_pass_max_latency`。
 
 ## `pipe_prepare_pool_queue_len`
 
@@ -572,6 +680,8 @@ description: "Alphabetical i - p"
 
 - 单位：字节
 - 描述：此进程使用的内存。
+
+此指标包含 `passthrough_mem_bytes` 统计的本机 pass-through 缓冲内存。pass-through 指标是进程总量的组成部分，而非额外内存；计算总用量时不要将两个指标相加。此记账指标不等同于容器 RSS。
 
 ## `process_thread_num`
 
