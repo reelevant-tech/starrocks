@@ -2456,6 +2456,10 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
             chooseBackendsArbitrary = true;
         }
 
+        int minReplicationNum = isColocateTable ? replicationNum :
+                GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo()
+                        .getMinReplicationNumForCreate(replicationNum);
+        int fewestReplicas = replicationNum;
         try {
             if (chooseBackendsArbitrary) {
                 backendsPerBucketSeq = Lists.newArrayList();
@@ -2476,18 +2480,8 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                 if (chooseBackendsArbitrary) {
                     // This is the first colocate table in the group, or just a normal table,
                     // randomly choose backends
-                    if (Config.enable_strict_storage_medium_check) {
-                        chosenBackendIds =
-                                chosenBackendIdBySeq(replicationNum, table.getLocation(), tabletMeta.getStorageMedium());
-                    } else {
-                        try {
-                            chosenBackendIds = chosenBackendIdBySeq(replicationNum, table.getLocation());
-                        } catch (DdlException ex) {
-                            throw new DdlException(String.format(
-                                    "%s, table=%s, replication_num=%d, default_replication_num=%d",
-                                    ex.getMessage(), table.getName(), replicationNum, Config.default_replication_num));
-                        }
-                    }
+                    chosenBackendIds = chooseBackendIdsForNewTablet(table, tabletMeta, replicationNum, minReplicationNum);
+                    fewestReplicas = Math.min(fewestReplicas, chosenBackendIds.size());
                     backendsPerBucketSeq.add(chosenBackendIds);
                 } else {
                     // get backends from existing backend sequence
@@ -2501,8 +2495,14 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                     Replica replica = new Replica(replicaId, backendId, replicaState, version, schemaHash);
                     tablet.addReplica(replica);
                 }
-                Preconditions.checkState(chosenBackendIds.size() == replicationNum,
+                Preconditions.checkState(chosenBackendIds.size() >= minReplicationNum
+                                && chosenBackendIds.size() <= replicationNum,
                         chosenBackendIds.size() + " vs. " + replicationNum);
+            }
+            if (fewestReplicas < replicationNum) {
+                LOG.warn("created tablets of index {} of table {} with {} of their {} replicas while backends are down, "
+                                + "the tablet scheduler will add the missing replicas once enough backends are back",
+                        index.getId(), table.getName(), fewestReplicas, replicationNum);
             }
 
             // In the following two situations, we should set the bucket seq for colocate group and persist the info,
@@ -2522,6 +2522,29 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                 colocateTableCreateSyncer.decrement();
             }
         }
+    }
+
+    // Chooses replicationNum backends, else fewer down to minReplicationNum, see
+    // Config.enable_create_tablet_with_quorum_replicas.
+    private List<Long> chooseBackendIdsForNewTablet(OlapTable table, TabletMeta tabletMeta, short replicationNum,
+                                                    int minReplicationNum) throws DdlException {
+        DdlException firstFailure = null;
+        for (int num = replicationNum; num >= minReplicationNum; num--) {
+            try {
+                return Config.enable_strict_storage_medium_check ?
+                        chosenBackendIdBySeq(num, table.getLocation(), tabletMeta.getStorageMedium()) :
+                        chosenBackendIdBySeq(num, table.getLocation());
+            } catch (DdlException e) {
+                if (firstFailure == null) {
+                    firstFailure = e;
+                }
+            }
+        }
+        if (Config.enable_strict_storage_medium_check) {
+            throw firstFailure;
+        }
+        throw new DdlException(String.format("%s, table=%s, replication_num=%d, default_replication_num=%d",
+                firstFailure.getMessage(), table.getName(), replicationNum, Config.default_replication_num));
     }
 
     // create replicas for tablet with random chosen backends

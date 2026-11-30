@@ -1556,6 +1556,17 @@ public class Config extends ConfigBase {
     public static boolean enable_strict_storage_medium_check = false;
 
     /**
+     * If set to true, while some backends are down, a new table or partition whose replication_num exceeds
+     * the alive backends is still created, as long as the alive backends can hold a majority of its replicas
+     * and the cluster has at least replication_num backends that are not decommissioned. Its tablets start
+     * with the replicas the alive backends can hold, and the tablet scheduler adds the missing ones once
+     * enough backends are back, as for the replicas of a dead backend.
+     * Colocate tables are not concerned.
+     */
+    @ConfField(mutable = true)
+    public static boolean enable_create_tablet_with_quorum_replicas = false;
+
+    /**
      * After dropping database(table/partition), you can recover it by using RECOVER stmt.
      * And this specifies the maximal data retention time. After time, the data will be deleted permanently.
      */
