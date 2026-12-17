@@ -92,6 +92,15 @@ This topic introduces the following types of FE configurations:
 - Description: The maximum length of the `ErrorMessage` field recorded in the audit log for a failed statement, counted in UTF-16 code units, so a character outside the Basic Multilingual Plane such as an emoji counts as two. A longer message is truncated and suffixed with `... /* truncated, audit_log_error_message_max_length=<value> */`; the suffix is not counted against the limit. Set it to `0` to stop recording error messages altogether, in which case the field is omitted from the audit record. Error messages are also omitted when `enable_sql_desensitize_in_log` is `true` or when `enable_audit_sql` is `false`, because an error message quotes the statement that failed, down to the values and the offending token.
 - Introduced in: 4.2.0
 
+### `audit_log_stmt_max_length`
+
+- Default: 0
+- Type: Int
+- Unit: Characters
+- Is mutable: Yes
+- Description: The maximum length of the `Stmt` field recorded in the audit log, counted in UTF-16 code units. A longer statement is truncated and suffixed with `... /* truncated, audit_log_stmt_max_length=<value> */`; the suffix is not counted against the limit. `0` or a negative value records the whole statement. Use it to keep statements that carry large literals, such as `INSERT INTO ... VALUES` with JSON documents, from writing megabytes per audit record.
+- Introduced in: -
+
 ### `audit_log_json_format`
 
 - Default: false
