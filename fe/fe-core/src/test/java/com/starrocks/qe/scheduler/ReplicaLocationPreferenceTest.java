@@ -27,7 +27,6 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -221,12 +220,11 @@ public class ReplicaLocationPreferenceTest {
     }
 
     /**
-     * A load per backend, and what the tier choice counted and sent.
+     * A load per backend, and what the tier choice counted.
      */
     private static class RecordingLoad implements ReplicaLocationPreference.LoadView {
         private final Map<Long, Double> loads;
         private final List<String> counted = new ArrayList<>();
-        private final List<Long> sent = new ArrayList<>();
 
         RecordingLoad(Map<Long, Double> loads) {
             this.loads = loads;
@@ -235,11 +233,6 @@ public class ReplicaLocationPreferenceTest {
         @Override
         public double loadOf(long backendId) {
             return loads.getOrDefault(backendId, Double.NaN);
-        }
-
-        @Override
-        public void noteSent(Collection<Long> backendIds) {
-            sent.addAll(backendIds);
         }
 
         @Override
@@ -267,8 +260,7 @@ public class ReplicaLocationPreferenceTest {
             Assertions.assertEquals(Decision.SPILL, preference.getLoadDecision());
             Assertions.assertFalse(preference.isSplit());
             Assertions.assertEquals(List.of("spill applied=true a->b"), load.counted);
-            // The query counts for the least loaded backend of tier b, which comes first there.
-            Assertions.assertEquals(List.of(3L), load.sent);
+            // The least loaded backend of tier b comes first there.
             Assertions.assertEquals(List.of(3L, 2L), preferred(preference, range(1, 2, 3, 4), ALL_AVAILABLE));
         } finally {
             Config.replica_location_load_balance = apply;
@@ -286,7 +278,6 @@ public class ReplicaLocationPreferenceTest {
             Assertions.assertEquals("a", preference.getChosenTierName());
             Assertions.assertEquals(Decision.SPILL, preference.getLoadDecision());
             Assertions.assertEquals(List.of("spill applied=false a->b"), load.counted);
-            Assertions.assertEquals(List.of(1L), load.sent);
             Assertions.assertEquals(List.of(1L), preferred(preference, range(1, 2, 3, 4), ALL_AVAILABLE));
         } finally {
             Config.replica_location_load_balance = apply;
@@ -328,13 +319,77 @@ public class ReplicaLocationPreferenceTest {
 
     @Test
     public void testLeastLoadedBackendComesFirstInsideTheTier() {
-        RecordingLoad load = new RecordingLoad(Map.of(2L, 0.7, 3L, 0.2));
-        ReplicaLocationPreference preference = tiers(load);
-        preference.prepare(scans(List.of(range(2, 3))), ALL_AVAILABLE);
-        Assertions.assertEquals("b", preference.getChosenTierName());
-        Assertions.assertEquals(Decision.LOCAL, preference.getLoadDecision());
-        Assertions.assertEquals(List.of(3L, 2L), preferred(preference, range(2, 3), ALL_AVAILABLE));
-        Assertions.assertEquals(List.of(3L, 2L), preference.preferBackends(List.of(2L, 3L), ALL_AVAILABLE));
-        Assertions.assertEquals(List.of(3L), load.sent);
+        boolean apply = Config.replica_location_load_balance;
+        try {
+            Config.replica_location_load_balance = true;
+            RecordingLoad load = new RecordingLoad(Map.of(2L, 0.7, 3L, 0.2));
+            ReplicaLocationPreference preference = tiers(load);
+            preference.prepare(scans(List.of(range(2, 3))), ALL_AVAILABLE);
+            Assertions.assertEquals("b", preference.getChosenTierName());
+            Assertions.assertEquals(Decision.LOCAL, preference.getLoadDecision());
+            Assertions.assertEquals(List.of(3L, 2L), preferred(preference, range(2, 3), ALL_AVAILABLE));
+            Assertions.assertEquals(List.of(3L, 2L), preference.preferBackends(List.of(2L, 3L), ALL_AVAILABLE));
+        } finally {
+            Config.replica_location_load_balance = apply;
+        }
+    }
+
+    @Test
+    public void testObservedLoadKeepsTheOrderOfTheBackends() {
+        boolean apply = Config.replica_location_load_balance;
+        try {
+            Config.replica_location_load_balance = false;
+            // Backend 3 is the least loaded of tier b, but without the flag the order is the one without any load.
+            RecordingLoad load = new RecordingLoad(Map.of(2L, 0.7, 3L, 0.2));
+            ReplicaLocationPreference observed = tiers(load);
+            observed.prepare(scans(List.of(range(2, 3))), ALL_AVAILABLE);
+            ReplicaLocationPreference withoutLoad = tiers();
+            withoutLoad.prepare(scans(List.of(range(2, 3))), ALL_AVAILABLE);
+            Assertions.assertEquals(preferred(withoutLoad, range(2, 3), ALL_AVAILABLE),
+                    preferred(observed, range(2, 3), ALL_AVAILABLE));
+            Assertions.assertEquals(List.of(2L, 3L), preferred(observed, range(2, 3), ALL_AVAILABLE));
+            Assertions.assertEquals(withoutLoad.preferBackends(List.of(2L, 3L), ALL_AVAILABLE),
+                    observed.preferBackends(List.of(2L, 3L), ALL_AVAILABLE));
+        } finally {
+            Config.replica_location_load_balance = apply;
+        }
+    }
+
+    @Test
+    public void testATierIsAsLoadedAsTheReplicasThatWouldReadTheQuery() {
+        boolean apply = Config.replica_location_load_balance;
+        try {
+            Config.replica_location_load_balance = true;
+            // Tier b has an idle backend 3, but the tablet is only on backend 2 there, hotter than backend 1.
+            RecordingLoad load = new RecordingLoad(Map.of(1L, 1.5, 2L, 2.0, 3L, 0.0));
+            ReplicaLocationPreference preference = tiers(load);
+            preference.prepare(scans(List.of(range(1, 2))), ALL_AVAILABLE);
+            Assertions.assertEquals("a", preference.getChosenTierName());
+            Assertions.assertEquals(List.of("hot_kept applied=true a->a"), load.counted);
+            // Two tablets in tier b, read by backends 2 and 3: the tier is as loaded as backend 3, the more loaded one.
+            // Backend 1 at 1.2 is hot, tier b at 0.9 is neither cool nor 30 % less loaded: the query stays.
+            load = new RecordingLoad(Map.of(1L, 1.2, 2L, 0.1, 3L, 0.9));
+            preference = tiers(load);
+            preference.prepare(scans(List.of(range(1, 2), range(1, 3))), ALL_AVAILABLE);
+            Assertions.assertEquals("a", preference.getChosenTierName());
+            Assertions.assertEquals(List.of("hot_kept applied=true a->a"), load.counted);
+        } finally {
+            Config.replica_location_load_balance = apply;
+        }
+    }
+
+    private static Backend backendIn(long id, String key, String value) {
+        Backend backend = new Backend(id, "127.0.0." + id, 9050);
+        backend.setLocation(key == null ? Map.of() : Map.of(key, value));
+        return backend;
+    }
+
+    @Test
+    public void testATierIsNamedByTheLocationsOfItsBackends() {
+        Assertions.assertEquals("dc:a,dc:b", ReplicaLocationPreference.locationsOf(
+                List.of(backendIn(1, "dc", "b"), backendIn(2, "dc", "a"), backendIn(3, "dc", "b"))));
+        Assertions.assertEquals(",dc:a", ReplicaLocationPreference.locationsOf(
+                List.of(backendIn(1, "dc", "a"), backendIn(2, null, null))));
+        Assertions.assertEquals(ReplicaLocationPreference.NO_BACKEND, ReplicaLocationPreference.locationsOf(List.of()));
     }
 }

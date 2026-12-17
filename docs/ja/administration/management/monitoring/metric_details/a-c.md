@@ -35,12 +35,12 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 ## `backend_load`
 
 - 単位: -
-- 説明: この FE から見た、`prefer_replica_location` の負荷を考慮した選択における BE の負荷です。実行中のクエリ数を `replica_location_hot_running_queries_per_core` とコア数の積で割った値と、CPU 使用率を `replica_location_hot_cpu_permille` で割った値のうち大きい方です。1 以上で BE は高負荷とみなされます。直近 5 秒以内にレポートがない場合は NaN です。ラベル: `backend_id`、`host`。
+- 説明: この FE から見た、`prefer_replica_location` の負荷を考慮した選択における BE の負荷です。実行中のクエリ数を `replica_location_hot_running_queries_per_core` とコア数の積で割った値と、CPU 使用率を `replica_location_hot_cpu_permille` で割った値のうち大きい方です。1 以上で BE は高負荷とみなされます。直近 5 秒以内にレポートがない場合は `-1` です。ラベル: `backend_id`、`host`。
 
 ## `backend_load_report_age_ms`
 
 - 単位: ミリ秒
-- 説明: この FE 上での、ある BE の直近のリソース使用状況レポートの経過時間です。5 秒を超えると、`prefer_replica_location` の負荷を考慮した選択はその BE の負荷を無視します。ラベル: `backend_id`、`host`。
+- 説明: この FE 上での、ある BE の直近のリソース使用状況レポートの経過時間です。5 秒を超えると、`prefer_replica_location` の負荷を考慮した選択はその BE の負荷を無視します。レポートが一度もない場合は `-1` です。ラベル: `backend_id`、`host`。
 
 ## `backend_rtt_ms`
 
@@ -50,7 +50,7 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 ## `backend_running_queries`
 
 - 単位: カウント
-- 説明: ある BE の直近のリソース使用状況レポート時点で実行中のクエリ数に、この FE がその後その BE に送ったクエリ数を加えた値です。ラベル: `backend_id`、`host`。
+- 説明: ある BE の直近のリソース使用状況レポート時点で実行中のクエリ数に、この FE がその後その BE に送り、まだ実行中のクエリ数を加えた値です。ラベル: `backend_id`、`host`。
 
 ## `base_compaction_task_byte_per_second`
 

@@ -35,12 +35,12 @@ description: "Alphabetical a - c"
 ## `backend_load`
 
 - 单位：-
-- 描述：该 FE 所见的某个 BE 在 `prefer_replica_location` 负载感知选择中的负载：取其运行中的查询数除以 `replica_location_hot_running_queries_per_core` 与核数之积，以及其 CPU 使用率除以 `replica_location_hot_cpu_permille`，两者中的较大值。从 1 开始该 BE 视为过热。最近 5 秒内没有上报时为 NaN。标签：`backend_id`、`host`。
+- 描述：该 FE 所见的某个 BE 在 `prefer_replica_location` 负载感知选择中的负载：取其运行中的查询数除以 `replica_location_hot_running_queries_per_core` 与核数之积，以及其 CPU 使用率除以 `replica_location_hot_cpu_permille`，两者中的较大值。从 1 开始该 BE 视为过热。最近 5 秒内没有上报时为 `-1`。标签：`backend_id`、`host`。
 
 ## `backend_load_report_age_ms`
 
 - 单位：毫秒
-- 描述：某个 BE 最近一次资源使用上报在该 FE 上的时长。超过 5 秒后，`prefer_replica_location` 的负载感知选择会忽略该 BE 的负载。标签：`backend_id`、`host`。
+- 描述：某个 BE 最近一次资源使用上报在该 FE 上的时长。超过 5 秒后，`prefer_replica_location` 的负载感知选择会忽略该 BE 的负载。没有任何上报时为 `-1`。标签：`backend_id`、`host`。
 
 ## `backend_rtt_ms`
 
@@ -50,7 +50,7 @@ description: "Alphabetical a - c"
 ## `backend_running_queries`
 
 - 单位：计数
-- 描述：某个 BE 在最近一次资源使用上报时运行中的查询数，加上该 FE 此后发往它的查询数。标签：`backend_id`、`host`。
+- 描述：某个 BE 在最近一次资源使用上报时运行中的查询数，加上该 FE 此后发往它且仍在运行的查询数。标签：`backend_id`、`host`。
 
 ## `base_compaction_task_byte_per_second`
 

@@ -18,10 +18,15 @@ import com.starrocks.common.Config;
 import com.starrocks.qe.scheduler.BackendLoadTracker.Choice;
 import com.starrocks.qe.scheduler.BackendLoadTracker.Decision;
 import com.starrocks.system.Backend;
+import com.starrocks.thrift.TResourceUsage;
+import com.starrocks.thrift.TUpdateResourceUsageRequest;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * The load of a backend from its report, and the tier choice by load of {@link BackendLoadTracker}.
@@ -118,7 +123,7 @@ public class BackendLoadTrackerTest {
         long now = System.currentTimeMillis();
         // 16 running queries on 8 cores at 2 per core: load 1; CPU 100 of 800 is 0.125.
         Assertions.assertEquals(1.0, BackendLoadTracker.load(backend(8, 16, 100), 0, now), 1e-9);
-        // The 8 queries this frontend sent since the report count too.
+        // The 8 queries this frontend sent since the report and that still run count too.
         Assertions.assertEquals(1.5, BackendLoadTracker.load(backend(8, 16, 100), 8, now), 1e-9);
         // CPU 900 of 800, from loads and compactions, makes it hot with few queries.
         Assertions.assertEquals(1.125, BackendLoadTracker.load(backend(8, 2, 900), 0, now), 1e-9);
@@ -141,5 +146,88 @@ public class BackendLoadTrackerTest {
         Assertions.assertFalse(Double.isNaN(BackendLoadTracker.load(backend, 0, reportMs + 5000)));
         Assertions.assertTrue(Double.isNaN(BackendLoadTracker.load(backend, 0, reportMs + 5001)));
         Assertions.assertTrue(Double.isNaN(BackendLoadTracker.load(new Backend(2L, "127.0.0.2", 9050), 0, reportMs)));
+    }
+
+    @Test
+    public void testOnlyTheQueriesStillRunningAddToTheReport() {
+        long now = System.currentTimeMillis();
+        Backend backend = new Backend(1L, "127.0.0.1", 9050);
+        backend.setCpuCores(32);
+        backend.updateResourceUsage(0, 0L, 0, now);
+        BackendLoadTracker tracker = new BackendLoadTracker(id -> id == 1L ? backend : null);
+        // 250 queries one after the other: each one finishes before the next, the backend runs one at most.
+        for (int i = 0; i < 250; i++) {
+            BackendLoadTracker.Inflight inflight = tracker.track(List.of(1L));
+            Assertions.assertEquals(1 / 64.0, tracker.loadOf(1L), 1e-9);
+            inflight.release();
+        }
+        Assertions.assertEquals(0.0, tracker.loadOf(1L), 1e-9);
+        // 64 queries at once on 32 cores at 2 per core: load 1. A query counts once on a backend.
+        List<BackendLoadTracker.Inflight> running = new ArrayList<>();
+        for (int i = 0; i < 64; i++) {
+            running.add(tracker.track(List.of(1L, 1L)));
+        }
+        Assertions.assertEquals(1.0, tracker.loadOf(1L), 1e-9);
+        // A query released twice counts once.
+        running.get(0).release();
+        running.get(0).release();
+        Assertions.assertEquals(63 / 64.0, tracker.loadOf(1L), 1e-9);
+        // The next report counts the queries that still run itself: the ones sent before it no longer add to it, and
+        // their end no longer takes from it.
+        backend.updateResourceUsage(63, 0L, 0, now + 1);
+        Assertions.assertEquals(63 / 64.0, tracker.loadOf(1L), 1e-9);
+        running.forEach(BackendLoadTracker.Inflight::release);
+        Assertions.assertEquals(63 / 64.0, tracker.loadOf(1L), 1e-9);
+    }
+
+    @Test
+    public void testPassedOnReportKeepsItsAge() {
+        long now = System.currentTimeMillis();
+        TResourceUsage usage = new TResourceUsage();
+        usage.setNum_running_queries(16);
+        usage.setCpu_used_permille(100);
+        Backend backend = new Backend(1L, "127.0.0.1", 9050);
+        backend.setCpuCores(8);
+        // A report that took 5.1 s to arrive is as old as it was on the leader: too old to count.
+        Assertions.assertTrue(BackendLoadTracker.apply(backend, usage, 5100, now));
+        Assertions.assertEquals(5100, now - backend.getLastUpdateResourceUsageMs());
+        Assertions.assertTrue(Double.isNaN(BackendLoadTracker.load(backend, 0, now)));
+        Assertions.assertTrue(BackendLoadTracker.apply(backend, usage, 100, now));
+        Assertions.assertEquals(1.0, BackendLoadTracker.load(backend, 0, now), 1e-9);
+        // A report older than the one the frontend has is dropped.
+        usage.setNum_running_queries(0);
+        Assertions.assertFalse(BackendLoadTracker.apply(backend, usage, 300, now));
+        Assertions.assertEquals(1.0, BackendLoadTracker.load(backend, 0, now), 1e-9);
+    }
+
+    @Test
+    public void testLeaderPassesOnTheAgeOfAReportAndNotAStaleOne() {
+        BackendLoadTracker.Report report = new BackendLoadTracker.Report(new TResourceUsage(), 10_000);
+        TUpdateResourceUsageRequest request = BackendLoadTracker.request(1L, report, 10_400);
+        Assertions.assertEquals(1L, request.getBackend_id());
+        Assertions.assertEquals(400, request.getReport_age_ms());
+        Assertions.assertNull(BackendLoadTracker.request(1L, report, 10_000 + BackendLoadTracker.MAX_REPORT_AGE_MS + 1));
+    }
+
+    @Test
+    public void testOnlyTheLeaderPassesReportsOn() {
+        Assertions.assertTrue(BackendLoadTracker.isFrom("172.17.255.32", "172.17.255.32"));
+        Assertions.assertFalse(BackendLoadTracker.isFrom("172.17.255.33", "172.17.255.32"));
+        Assertions.assertTrue(BackendLoadTracker.isFrom("127.0.0.1", "localhost"));
+        Assertions.assertFalse(BackendLoadTracker.isFrom(null, "172.17.255.32"));
+        Assertions.assertFalse(BackendLoadTracker.isFrom("172.17.255.32", null));
+    }
+
+    @Test
+    public void testDecisionLabelsAreBounded() {
+        BackendLoadTracker tracker = new BackendLoadTracker(id -> null);
+        for (int i = 0; i < BackendLoadTracker.MAX_DECISION_COUNTERS + 30; i++) {
+            tracker.decisionCounter(Decision.SPILL, true, "dc:a", "dc:" + i).increase(1L);
+        }
+        Assertions.assertEquals(BackendLoadTracker.MAX_DECISION_COUNTERS + 1, tracker.decisionCounterCount());
+        String other = BackendLoadTracker.OTHER_LOCATION;
+        Assertions.assertEquals(30L, (long) tracker.decisionCounter(Decision.SPILL, true, other, other).getValue());
+        // A label set counted before the limit keeps its counter.
+        Assertions.assertEquals(1L, (long) tracker.decisionCounter(Decision.SPILL, true, "dc:a", "dc:0").getValue());
     }
 }
