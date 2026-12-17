@@ -164,7 +164,9 @@ public class BackendLatencyProber extends FrontendDaemon {
                 MetricRepo.addMetric(gauge);
                 gauges.put(backend.getId(), gauge);
             }
-            gauge.setValue(rttMs(backend.getId()).orElse(Double.NaN));
+            // -1 without a probe that succeeded: NaN is no number in the JSON of the metrics.
+            gauge.setValue(rttMs(backend.getId()).orElse(-1.0));
+            GlobalStateMgr.getCurrentState().getBackendLoadTracker().registerGauges(backend);
         }
     }
 

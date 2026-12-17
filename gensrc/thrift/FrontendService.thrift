@@ -1749,6 +1749,8 @@ struct TGetTabletScheduleResponse {
 struct TUpdateResourceUsageRequest {
     1: optional i64 backend_id 
     2: optional ResourceUsage.TResourceUsage resource_usage
+    // How long ago the leader frontend received the report that it passes on.
+    3: optional i64 report_age_ms
 }
 
 struct TUpdateResourceUsageResponse {

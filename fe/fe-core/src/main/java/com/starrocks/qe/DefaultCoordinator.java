@@ -76,6 +76,7 @@ import com.starrocks.planner.ScanNode;
 import com.starrocks.planner.StreamLoadPlanner;
 import com.starrocks.proto.PPlanFragmentCancelReason;
 import com.starrocks.proto.PQueryStatistics;
+import com.starrocks.qe.scheduler.BackendLoadTracker;
 import com.starrocks.qe.scheduler.Coordinator;
 import com.starrocks.qe.scheduler.Deployer;
 import com.starrocks.qe.scheduler.QueryRuntimeProfile;
@@ -185,6 +186,8 @@ public class DefaultCoordinator extends Coordinator {
     private LogicalSlot slot = null;
 
     private ShortCircuitExecutor shortCircuitExecutor = null;
+    // The query on its backends for the backend load, until it finishes.
+    private volatile BackendLoadTracker.Inflight inflight = null;
     private boolean isShortCircuit = false;
     private boolean isBinaryRow = false;
     private final AtomicBoolean externalResourcesCleared = new AtomicBoolean(false);
@@ -538,6 +541,10 @@ public class DefaultCoordinator extends Coordinator {
             jobSpec.getSlotProvider().cancelSlotRequirement(slot);
             jobSpec.getSlotProvider().releaseSlot(slot);
         }
+        // The query no longer runs on its backends, even while its profile is still awaited.
+        if (inflight != null) {
+            inflight.release();
+        }
     }
 
     @Override
@@ -593,6 +600,12 @@ public class DefaultCoordinator extends Coordinator {
             throw e;
         }
 
+        if (option.doDeploy) {
+            if (inflight != null) {
+                inflight.release();
+            }
+            inflight = BackendLoadTracker.trackQuery(coordinatorPreprocessor.getWorkerProvider().getSelectedWorkerIds());
+        }
         try {
             try (Timer timer = Tracers.watchScope(Tracers.Module.SCHEDULER, "Deploy")) {
                 deliverExecFragments(option);

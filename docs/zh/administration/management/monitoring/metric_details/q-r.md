@@ -121,6 +121,11 @@ products: [oss, enterprise, cloud, anywhere]
 - 单位：个
 - 描述：FE Catalog 回收站中当前保留的表数量。
 
+## `replica_location_load_decisions`
+
+- 单位：计数
+- 描述：设置了 `prefer_replica_location` 的查询数，按 BE 负载对其 Location 的影响分类。标签 `decision`：`local`（最近的 Location 未过热）、`spill`（转移到更空闲的 Location）、`least_loaded`（所有 Location 均过热，转移到负载最低的 Location）、`hot_kept`（留在过热的 Location）、`no_signal`（没有最近的负载上报）。标签 `applied`：当 `replica_location_load_balance` 为 `false` 时为 `false`，此时查询保留原 Location，计数表示负载本会产生的影响。标签 `from` 和 `to`：查询原本的 Location 以及负载给出的 Location，以其 BE 的 Location 排序命名（没有匹配的 BE 时为 `none`）；超过 256 组标签后为 `other`。
+
 ## `replica_location_queries_first_tier`
 
 - 单位：计数

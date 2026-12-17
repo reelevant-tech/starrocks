@@ -28,10 +28,30 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - 単位: カウント
 - 説明: タブレットデルタライタースレッドプール内のキューに入れられたタスク数。
 
+## `backend_cpu_used_permille`
+
+- 単位: パーミル
+- 説明: この FE から見た、ある BE の直近のリソース使用状況レポート時点の CPU 使用率です（コア数に対するパーミル）。Leader FE が BE のレポートを他の FE に転送します。ラベル: `backend_id`、`host`。`prefer_replica_location` の負荷を考慮した選択で使用されます。
+
+## `backend_load`
+
+- 単位: -
+- 説明: この FE から見た、`prefer_replica_location` の負荷を考慮した選択における BE の負荷です。実行中のクエリ数を `replica_location_hot_running_queries_per_core` とコア数の積で割った値と、CPU 使用率を `replica_location_hot_cpu_permille` で割った値のうち大きい方です。1 以上で BE は高負荷とみなされます。直近 5 秒以内にレポートがない場合は `-1` です。ラベル: `backend_id`、`host`。
+
+## `backend_load_report_age_ms`
+
+- 単位: ミリ秒
+- 説明: この FE 上での、ある BE の直近のリソース使用状況レポートの経過時間です。5 秒を超えると、`prefer_replica_location` の負荷を考慮した選択はその BE の負荷を無視します。レポートが一度もない場合は `-1` です。ラベル: `backend_id`、`host`。
+
 ## `backend_rtt_ms`
 
 - 単位: ミリ秒
-- 説明: この FE から BE へのネットワークの往復時間です。`backend_latency_probe_interval_ms` ごとに TCP 接続で測定し、直近 `backend_latency_probe_window` 回の測定の最小値を取ります。ラベル: `backend_id`、`host`。`prefer_replica_location` = `auto` のときに BE の Location を並べるために使われます。
+- 説明: この FE から BE へのネットワークの往復時間です。`backend_latency_probe_interval_ms` ごとに TCP 接続で測定し、直近 `backend_latency_probe_window` 回の測定の最小値を取り、成功した測定がない場合は `-1` です。ラベル: `backend_id`、`host`。`prefer_replica_location` = `auto` のときに BE の Location を並べるために使われます。
+
+## `backend_running_queries`
+
+- 単位: カウント
+- 説明: ある BE の直近のリソース使用状況レポート時点で実行中のクエリ数に、この FE がその後その BE に送ったクエリ数を加え、その後この FE で実行が終わったクエリ数を引いた値です。ラベル: `backend_id`、`host`。
 
 ## `base_compaction_task_byte_per_second`
 

@@ -79,6 +79,11 @@ products: [oss, enterprise, cloud, anywhere]
 - 単位: 個
 - 説明: FE カタログのリサイクルビンに現在保持されているテーブルの数。
 
+## `replica_location_load_decisions`
+
+- 単位: カウント
+- 説明: `prefer_replica_location` が設定されたクエリの数を、BE の負荷がその Location に与えた影響ごとに示します。ラベル `decision`: `local`（最も近い Location が高負荷でない）、`spill`（より負荷の低い Location に移動）、`least_loaded`（すべての Location が高負荷で、最も負荷の低い Location に移動）、`hot_kept`（高負荷の Location に留まった）、`no_signal`（直近の負荷レポートがない）。ラベル `applied`: `replica_location_load_balance` が `false` の場合は `false` で、クエリは元の Location に留まり、カウントは負荷が与えたはずの影響を示します。ラベル `from` と `to`: クエリが元々いた Location と、負荷によって割り当てられた Location です。その BE の Location をソートした名前で、一致する BE がない場合は `none` です。ラベルの組み合わせが 256 を超えると `other` になります。
+
 ## `replica_location_queries_first_tier`
 
 - 単位: カウント

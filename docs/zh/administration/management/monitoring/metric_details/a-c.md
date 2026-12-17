@@ -28,10 +28,30 @@ products: [oss, enterprise, cloud, anywhere]
 - 单位：计数
 - 描述：tablet delta writer 线程池中排队的任务数量。
 
+## `backend_cpu_used_permille`
+
+- 单位：千分比
+- 描述：该 FE 所见的某个 BE 在最近一次资源使用上报时的 CPU 使用率（占其核数的千分比）：Leader FE 会把 BE 的上报转发给其他 FE。标签：`backend_id`、`host`。供 `prefer_replica_location` 的负载感知选择使用。
+
+## `backend_load`
+
+- 单位：-
+- 描述：该 FE 所见的某个 BE 在 `prefer_replica_location` 负载感知选择中的负载：取其运行中的查询数除以 `replica_location_hot_running_queries_per_core` 与核数之积，以及其 CPU 使用率除以 `replica_location_hot_cpu_permille`，两者中的较大值。从 1 开始该 BE 视为过热。最近 5 秒内没有上报时为 `-1`。标签：`backend_id`、`host`。
+
+## `backend_load_report_age_ms`
+
+- 单位：毫秒
+- 描述：某个 BE 最近一次资源使用上报在该 FE 上的时长。超过 5 秒后，`prefer_replica_location` 的负载感知选择会忽略该 BE 的负载。没有任何上报时为 `-1`。标签：`backend_id`、`host`。
+
 ## `backend_rtt_ms`
 
 - 单位：毫秒
-- 描述：该 FE 到某个 BE 的网络往返时间，每 `backend_latency_probe_interval_ms` 通过一次 TCP 连接测量，取最近 `backend_latency_probe_window` 次探测的最小值。标签：`backend_id`、`host`。用于在 `prefer_replica_location` = `auto` 时对 BE 的 Location 排序。
+- 描述：该 FE 到某个 BE 的网络往返时间，每 `backend_latency_probe_interval_ms` 通过一次 TCP 连接测量，取最近 `backend_latency_probe_window` 次探测的最小值，均未成功时为 `-1`。标签：`backend_id`、`host`。用于在 `prefer_replica_location` = `auto` 时对 BE 的 Location 排序。
+
+## `backend_running_queries`
+
+- 单位：计数
+- 描述：某个 BE 在最近一次资源使用上报时运行中的查询数，加上该 FE 此后发往它的查询数，减去该 FE 此后执行结束的查询数。标签：`backend_id`、`host`。
 
 ## `base_compaction_task_byte_per_second`
 
