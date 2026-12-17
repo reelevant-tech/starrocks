@@ -162,6 +162,29 @@ public class AuditEventTest {
     }
 
     @Test
+    public void testSetStmtTruncates() {
+        int original = Config.audit_log_stmt_max_length;
+        try {
+            Config.audit_log_stmt_max_length = 0;
+            Assertions.assertEquals("0123456789abcdef",
+                    new AuditEvent.AuditEventBuilder().setStmt("0123456789abcdef").build().stmt);
+
+            Config.audit_log_stmt_max_length = 10;
+            Assertions.assertEquals("0123456789... /* truncated, audit_log_stmt_max_length=10 */",
+                    new AuditEvent.AuditEventBuilder().setStmt("0123456789abcdef").build().stmt);
+            Assertions.assertEquals("0123456789",
+                    new AuditEvent.AuditEventBuilder().setStmt("0123456789").build().stmt);
+
+            // Truncating must not cut a surrogate pair in half.
+            Config.audit_log_stmt_max_length = 4;
+            Assertions.assertEquals("abc... /* truncated, audit_log_stmt_max_length=4 */",
+                    new AuditEvent.AuditEventBuilder().setStmt("abc😀def").build().stmt);
+        } finally {
+            Config.audit_log_stmt_max_length = original;
+        }
+    }
+
+    @Test
     public void testNormalizeErrorMessageRedactsCredentials() {
         String redacted = AuditEvent.normalizeErrorMessage(
                 "failed to access \"aws.s3.secret_key\" = \"AKIAsecret\" bucket");
