@@ -51,7 +51,7 @@ For more information on how to build a monitoring service for your StarRocks clu
 ## `backend_running_queries`
 
 - Unit: Count
-- Description: Queries running on a BE at its last resource usage report, plus those this FE sent it since and that still run. Labels: `backend_id`, `host`.
+- Description: Queries running on a BE at its last resource usage report, plus those this FE sent it since, minus those of this FE whose execution ended since. Labels: `backend_id`, `host`.
 
 ## `base_compaction_task_byte_per_second`
 

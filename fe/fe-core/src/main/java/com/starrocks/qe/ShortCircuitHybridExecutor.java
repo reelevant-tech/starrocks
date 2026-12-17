@@ -31,7 +31,6 @@ import com.starrocks.planner.PlanNode;
 import com.starrocks.planner.ProjectNode;
 import com.starrocks.planner.expression.ExprToThrift;
 import com.starrocks.proto.PExecShortCircuitResult;
-import com.starrocks.qe.scheduler.BackendLoadTracker;
 import com.starrocks.qe.scheduler.LazyWorkerProvider;
 import com.starrocks.qe.scheduler.NonRecoverableException;
 import com.starrocks.qe.scheduler.ReplicaLocationPreference;
@@ -56,7 +55,6 @@ import org.apache.log4j.LogManager;
 import org.apache.log4j.Logger;
 import org.apache.thrift.TDeserializer;
 
-import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.List;
@@ -76,8 +74,6 @@ import static com.starrocks.qe.scheduler.DefaultWorkerProvider.isWorkerAvailable
 public class ShortCircuitHybridExecutor extends ShortCircuitExecutor {
 
     private static final Logger LOG = LogManager.getLogger(ShortCircuitHybridExecutor.class);
-
-    private final Map<TNetworkAddress, Long> backendIdOfAddress = new HashMap<>();
 
     public ShortCircuitHybridExecutor(ConnectContext context, PlanFragment planFragment,
                                       List<TScanRangeLocations> scanRangeLocations, TDescriptorTable tDescriptorTable,
@@ -110,9 +106,6 @@ public class ShortCircuitHybridExecutor extends ShortCircuitExecutor {
         MetricRepo.COUNTER_SHORTCIRCUIT_RPC.increase((long) be2ShortCircuitRequests.size());
         be2ShortCircuitRequests.forEach((beAddress, tRequest) -> {
             PBackendService service = BrpcProxy.getBackendService(beAddress);
-            Long backendId = backendIdOfAddress.get(beAddress);
-            BackendLoadTracker.Inflight inflight =
-                    backendId == null ? null : BackendLoadTracker.trackQuery(List.of(backendId));
             try {
                 PExecShortCircuitRequest pRequest = new PExecShortCircuitRequest();
                 pRequest.setAttachmentProtocol(protocol);
@@ -166,10 +159,6 @@ public class ShortCircuitHybridExecutor extends ShortCircuitExecutor {
             } catch (Throwable e) {
                 throw new RuntimeException("Execute short circuit failed, reason: "
                         + e.getMessage() + " backend: " + beAddress.getHostname() + ", port:" + beAddress.getPort(), e);
-            } finally {
-                if (inflight != null) {
-                    inflight.release();
-                }
             }
 
         });
@@ -242,10 +231,7 @@ public class ShortCircuitHybridExecutor extends ShortCircuitExecutor {
             if (be.isEmpty()) {
                 workerProvider.get().reportWorkerNotFoundException("No alive backend for short-circuit query. ");
             }
-            be.ifPresent(backend -> {
-                backend2Tablets.put(backend.getBrpcAddress(), tabletWithVersion);
-                backendIdOfAddress.put(backend.getBrpcAddress(), backend.getId());
-            });
+            be.ifPresent(backend -> backend2Tablets.put(be.get().getBrpcAddress(), tabletWithVersion));
         }
         return backend2Tablets;
     }

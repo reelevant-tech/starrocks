@@ -51,7 +51,7 @@ products: [oss, enterprise, cloud, anywhere]
 ## `backend_running_queries`
 
 - 单位：计数
-- 描述：某个 BE 在最近一次资源使用上报时运行中的查询数，加上该 FE 此后发往它且仍在运行的查询数。标签：`backend_id`、`host`。
+- 描述：某个 BE 在最近一次资源使用上报时运行中的查询数，加上该 FE 此后发往它的查询数，减去该 FE 此后执行结束的查询数。标签：`backend_id`、`host`。
 
 ## `base_compaction_task_byte_per_second`
 

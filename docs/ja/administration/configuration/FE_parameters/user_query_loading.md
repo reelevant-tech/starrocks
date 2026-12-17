@@ -280,7 +280,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Double
 - 単位：-
 - 変更可能：Yes
-- 説明：BE の CPU コアあたりの実行中クエリ数がこの値に達すると、`prefer_replica_location` はその BE を高負荷とみなします。実行中クエリ数は、BE が直近のリソース使用状況レポートで Leader FE に報告した数に、この FE がその後その BE に送り、まだ実行中のクエリ数を加えたものです。Leader FE はこれらのレポートを 500 ミリ秒ごとに他の FE に転送します。`0` の場合、実行中クエリ数は無視されます。
+- 説明：BE の CPU コアあたりの実行中クエリ数がこの値に達すると、`prefer_replica_location` はその BE を高負荷とみなします。実行中クエリ数は、BE が直近のリソース使用状況レポートで Leader FE に報告した数に、この FE がその後その BE に送ったクエリ数を加え、その後この FE で実行が終わったクエリ数を引いたものです。Leader FE はこれらのレポートを 500 ミリ秒ごとに他の FE に転送します。`0` の場合、実行中クエリ数は無視されます。
 - 導入時期：v4.2
 
 ### `replica_location_hot_cpu_permille`
