@@ -184,6 +184,9 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true, comment = "Max length of the error message recorded in the audit log, truncate " +
             "messages longer than this specified limit. Set to 0 to stop recording error messages. Default: 1024")
     public static int audit_log_error_message_max_length = 1024;
+    @ConfField(mutable = true, comment = "Max length of the statement recorded in the audit log, truncate " +
+            "statements longer than this specified limit. 0 or a negative value keeps the whole statement. Default: 0")
+    public static int audit_log_stmt_max_length = 0;
     @ConfField
     public static boolean audit_log_enable_compress = false;
 
