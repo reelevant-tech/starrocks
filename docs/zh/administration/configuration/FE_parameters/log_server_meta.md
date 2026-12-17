@@ -101,6 +101,8 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 审计日志中 `Stmt` 字段记录的最大长度，按 UTF-16 code unit 计算。超长的语句会被截断，并追加 `... /* truncated, audit_log_stmt_max_length=<value> */`，该后缀本身不计入上限。设置为 `0` 或负数表示记录完整语句。可用于避免携带大字面量的语句（例如包含 JSON 文档的 `INSERT INTO ... VALUES`）让单条审计记录达到数 MB。
 - 引入版本: -
 
+### `audit_log_json_format`
+
 - 默认值: false
 - 类型: Boolean
 - 单位: N/A
