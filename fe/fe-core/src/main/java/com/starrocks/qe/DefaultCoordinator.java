@@ -601,6 +601,9 @@ public class DefaultCoordinator extends Coordinator {
         }
 
         if (option.doDeploy) {
+            if (inflight != null) {
+                inflight.release();
+            }
             inflight = BackendLoadTracker.trackQuery(coordinatorPreprocessor.getWorkerProvider().getSelectedWorkerIds());
         }
         try {
