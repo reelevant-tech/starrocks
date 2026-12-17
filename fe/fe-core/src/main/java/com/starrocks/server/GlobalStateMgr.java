@@ -200,6 +200,7 @@ import com.starrocks.qe.ShowExecutor;
 import com.starrocks.qe.SimpleScheduler;
 import com.starrocks.qe.VariableMgr;
 import com.starrocks.qe.scheduler.BackendLatencyProber;
+import com.starrocks.qe.scheduler.BackendLoadTracker;
 import com.starrocks.qe.scheduler.Deployer;
 import com.starrocks.qe.scheduler.slot.BaseSlotManager;
 import com.starrocks.qe.scheduler.slot.GlobalSlotProvider;
@@ -324,6 +325,7 @@ public class GlobalStateMgr {
 
     private final PortConnectivityChecker portConnectivityChecker;
     private final BackendLatencyProber backendLatencyProber;
+    private final BackendLoadTracker backendLoadTracker;
 
     private final Load load;
     private final LoadMgr loadMgr;
@@ -601,6 +603,10 @@ public class GlobalStateMgr {
         return backendLatencyProber;
     }
 
+    public BackendLoadTracker getBackendLoadTracker() {
+        return backendLoadTracker;
+    }
+
     public TabletInvertedIndex getTabletInvertedIndex() {
         return this.tabletInvertedIndex;
     }
@@ -694,6 +700,7 @@ public class GlobalStateMgr {
         this.heartbeatMgr = new HeartbeatMgr(!isCkptGlobalState);
         this.portConnectivityChecker = new PortConnectivityChecker();
         this.backendLatencyProber = new BackendLatencyProber();
+        this.backendLoadTracker = new BackendLoadTracker();
 
         // Alter Job Manager
         // Alter Job Manager

@@ -165,6 +165,7 @@ public class BackendLatencyProber extends FrontendDaemon {
                 gauges.put(backend.getId(), gauge);
             }
             gauge.setValue(rttMs(backend.getId()).orElse(Double.NaN));
+            GlobalStateMgr.getCurrentState().getBackendLoadTracker().registerGauges(backend);
         }
     }
 

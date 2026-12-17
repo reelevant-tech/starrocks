@@ -212,6 +212,10 @@ public class ShortCircuitHybridExecutor extends ShortCircuitExecutor {
                 .filter(be -> isWorkerAvailable(be.getValue()))
                 .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
         ReplicaLocationPreference locationPreference = ReplicaLocationPreference.of(context);
+        if (locationPreference != null) {
+            locationPreference.prepare(List.of(new ReplicaLocationPreference.Scan(scanRangeLocations, -1)),
+                    aliveIdToBackends::containsKey);
+        }
         for (TScanRangeLocations range : scanRangeLocations) {
             TInternalScanRange internalScanRange = range.getScan_range().getInternal_scan_range();
             Set<Long> scanBackendIds =
