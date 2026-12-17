@@ -230,6 +230,16 @@ public class AuditEvent {
         return normalized;
     }
 
+    public static String truncateStmt(String stmt) {
+        int maxLength = Config.audit_log_stmt_max_length;
+        if (maxLength <= 0 || stmt == null || stmt.length() <= maxLength) {
+            return stmt;
+        }
+        // Back off one char rather than cut a surrogate pair in half.
+        int end = Character.isHighSurrogate(stmt.charAt(maxLength - 1)) ? maxLength - 1 : maxLength;
+        return stmt.substring(0, end) + "... /* truncated, audit_log_stmt_max_length=" + maxLength + " */";
+    }
+
     public void calculateCacheHitRatio() {
         if (!isQuery || RunMode.isSharedNothingMode()) {
             return;
@@ -452,7 +462,7 @@ public class AuditEvent {
         }
 
         public AuditEventBuilder setStmt(String stmt) {
-            auditEvent.stmt = stmt;
+            auditEvent.stmt = truncateStmt(stmt);
             return this;
         }
 

@@ -93,7 +93,14 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 语句执行失败时，审计日志中 `ErrorMessage` 字段记录的最大长度，按 UTF-16 code unit 计算，因此基本多文种平面之外的字符（例如 emoji）按两个计。超长的错误信息会被截断，并追加 `... /* truncated, audit_log_error_message_max_length=<value> */`，该后缀本身不计入上限。设置为 `0` 表示不再记录错误信息，此时审计记录中不会出现该字段。当 `enable_sql_desensitize_in_log` 为 `true`，或 `enable_audit_sql` 为 `false` 时，同样不记录错误信息，因为错误信息会引用导致语句失败的具体值和出错的 token。
 - 引入版本: 4.2.0
 
-### `audit_log_json_format`
+### `audit_log_stmt_max_length`
+
+- 默认值: 0
+- 类型: Int
+- 单位: 字符
+- 是否可变: Yes
+- 描述: 审计日志中 `Stmt` 字段记录的最大长度，按 UTF-16 code unit 计算。超长的语句会被截断，并追加 `... /* truncated, audit_log_stmt_max_length=<value> */`，该后缀本身不计入上限。设置为 `0` 或负数表示记录完整语句。可用于避免携带大字面量的语句（例如包含 JSON 文档的 `INSERT INTO ... VALUES`）让单条审计记录达到数 MB。
+- 引入版本: -
 
 - 默认值: false
 - 类型: Boolean

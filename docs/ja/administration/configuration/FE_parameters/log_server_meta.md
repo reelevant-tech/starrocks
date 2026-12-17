@@ -93,6 +93,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：ステートメントが失敗した場合に監査ログの `ErrorMessage` フィールドへ記録される最大長です。長さは UTF-16 コードユニットで数えるため、絵文字などの基本多言語面外の文字は 2 としてカウントされます。これを超えるエラーメッセージは切り詰められ、末尾に `... /* truncated, audit_log_error_message_max_length=<value> */` が付きます（この接尾辞は上限に含まれません）。`0` に設定するとエラーメッセージは記録されず、監査レコードにこのフィールドは現れません。エラーメッセージはステートメントを失敗させた値やエラー箇所のトークンを含むため、`enable_sql_desensitize_in_log` が `true` の場合、および `enable_audit_sql` が `false` の場合も記録されません。
 - 導入時期：4.2.0
 
+### `audit_log_stmt_max_length`
+
+- デフォルト：0
+- タイプ：Int
+- 単位：文字
+- 変更可能：Yes
+- 説明：監査ログの `Stmt` フィールドへ記録される最大長です。長さは UTF-16 コードユニットで数えます。これを超えるステートメントは切り詰められ、末尾に `... /* truncated, audit_log_stmt_max_length=<value> */` が付きます（この接尾辞は上限に含まれません）。`0` または負の値の場合はステートメント全体を記録します。JSON ドキュメントを含む `INSERT INTO ... VALUES` のように大きなリテラルを持つステートメントで、監査レコード 1 件が数 MB になるのを防ぐために使用します。
+- 導入時期：-
+
 ### `audit_log_json_format`
 
 - デフォルト：false
