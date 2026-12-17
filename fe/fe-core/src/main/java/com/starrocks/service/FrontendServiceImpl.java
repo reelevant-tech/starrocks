@@ -2774,12 +2774,16 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     }
 
     /**
-     * This RPC method does nothing. It is just for compatibility.
-     * From the version 3.2, the resource usage is only maintained in the master FE, and isn't synchronized between FEs anymore.
+     * The leader passes on to the other frontends the resource usage that the backends report to it, which the
+     * load-aware location choice of prefer_replica_location reads on every frontend (BackendLoadTracker). The query
+     * queue keeps using the leader's own copy only.
      */
     @Override
-    @Deprecated
     public TUpdateResourceUsageResponse updateResourceUsage(TUpdateResourceUsageRequest request) throws TException {
+        if (request.isSetBackend_id() && request.isSetResource_usage()) {
+            GlobalStateMgr.getCurrentState().getBackendLoadTracker()
+                    .applyPublished(request.getBackend_id(), request.getResource_usage());
+        }
         TUpdateResourceUsageResponse res = new TUpdateResourceUsageResponse();
         TStatus status = new TStatus(TStatusCode.OK);
         res.setStatus(status);

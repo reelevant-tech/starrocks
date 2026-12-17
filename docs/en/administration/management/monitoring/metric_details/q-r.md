@@ -121,6 +121,11 @@ products: [oss, enterprise, cloud, anywhere]
 - Unit: Count
 - Description: Number of tables currently held in the FE catalog recycle bin.
 
+## `replica_location_load_decisions`
+
+- Unit: Count
+- Description: Number of queries with `prefer_replica_location` set, by what the BE load did to their location. Label `decision`: `local` (the nearest location is not hot), `spill` (moved to a cooler location), `least_loaded` (every location hot, moved to the least loaded one), `hot_kept` (stayed in a hot location), `no_signal` (no recent load report). Label `applied`: `false` while `replica_location_load_balance` is `false`, where the query kept its location and the count shows what the load would have done. Labels `from` and `to`: the location the query had and the one the load gave it.
+
 ## `replica_location_queries_first_tier`
 
 - Unit: Count

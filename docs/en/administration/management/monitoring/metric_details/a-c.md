@@ -28,10 +28,30 @@ For more information on how to build a monitoring service for your StarRocks clu
 - Unit: Count
 - Description: Queued task count in the tablet delta writer thread pool.
 
+## `backend_cpu_used_permille`
+
+- Unit: Permille
+- Description: CPU use of a BE, in permille of its cores, at its last resource usage report, as this FE sees it: the leader FE passes the reports of the BEs on to the other FEs. Labels: `backend_id`, `host`. Read by the load-aware choice of `prefer_replica_location`.
+
+## `backend_load`
+
+- Unit: -
+- Description: Load of a BE for the load-aware choice of `prefer_replica_location`, as this FE sees it: the larger of its running queries over `replica_location_hot_running_queries_per_core` times its cores, and of its CPU use over `replica_location_hot_cpu_permille`. The BE is hot from 1. NaN without a report from the last 5 seconds. Labels: `backend_id`, `host`.
+
+## `backend_load_report_age_ms`
+
+- Unit: ms
+- Description: Age of the last resource usage report of a BE on this FE. Above 5 seconds, the load-aware choice of `prefer_replica_location` ignores the load of the BE. Labels: `backend_id`, `host`.
+
 ## `backend_rtt_ms`
 
 - Unit: ms
 - Description: Network round trip from this FE to a BE, measured by a TCP connection every `backend_latency_probe_interval_ms`; the minimum over the last `backend_latency_probe_window` probes. Labels: `backend_id`, `host`. Orders the BE locations for `prefer_replica_location` = `auto`.
+
+## `backend_running_queries`
+
+- Unit: Count
+- Description: Queries running on a BE at its last resource usage report, plus those this FE sent it since. Labels: `backend_id`, `host`.
 
 ## `base_compaction_task_byte_per_second`
 

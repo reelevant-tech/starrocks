@@ -265,6 +265,33 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：`prefer_replica_location` を使用すると、クエリは最も近い Location で実行され、そこに利用可能なレプリカがない Tablet は次の Location から読み取られます。オプティマイザが、スキャンがそれらの Tablet から返す行数をこの値より多いと見積もった場合、それらの行が Location をまたがないように、クエリ全体が、すべての Tablet に利用可能なレプリカがある最も近い Location で実行されます。
 - 導入時期：v4.2
 
+### `replica_location_load_balance`
+
+- デフォルト：false
+- タイプ：Boolean
+- 単位：-
+- 変更可能：Yes
+- 説明：`prefer_replica_location` を使用する場合に、Location の BE が高負荷のとき、クエリがより負荷の低い Location（読み取るすべての Tablet に利用可能なレプリカがある Location）に移動するかどうかです。高負荷の Location が移動させるクエリの割合は負荷に応じて増加します。負荷 1 では移動せず、負荷 1.5 以上ではすべて移動します。`false` の場合、すべてのクエリは元の Location に留まり、メトリクス `replica_location_load_decisions` は負荷が変えたはずの内容だけを数えます。
+- 導入時期：v4.2
+
+### `replica_location_hot_running_queries_per_core`
+
+- デフォルト：2.0
+- タイプ：Double
+- 単位：-
+- 変更可能：Yes
+- 説明：BE の CPU コアあたりの実行中クエリ数がこの値に達すると、`prefer_replica_location` はその BE を高負荷とみなします。実行中クエリ数は、BE が直近のリソース使用状況レポートで Leader FE に報告した数に、この FE がその後その BE に送ったクエリ数を加えたものです。Leader FE はこれらのレポートを 500 ミリ秒ごとに他の FE に転送します。`0` の場合、実行中クエリ数は無視されます。
+- 導入時期：v4.2
+
+### `replica_location_hot_cpu_permille`
+
+- デフォルト：800
+- タイプ：Int
+- 単位：パーミル
+- 変更可能：Yes
+- 説明：BE の CPU 使用率（コア数に対するパーミル。ロードと Compaction を含む）がこの値に達すると、`prefer_replica_location` はその BE を高負荷とみなします。`0` の場合、CPU 使用率は無視されます。
+- 導入時期：v4.2
+
 ### `default_mv_refresh_mode`
 
 - デフォルト：pct

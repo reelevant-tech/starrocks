@@ -441,6 +441,13 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
         return cpuUsedPermille;
     }
 
+    /**
+     * @return when the resource usage was last updated on this frontend, 0 when never
+     */
+    public long getLastUpdateResourceUsageMs() {
+        return lastUpdateResourceUsageMs;
+    }
+
     public void updateResourceUsage(int numRunningQueries, long memUsedBytes, int cpuUsedPermille) {
         this.numRunningQueries = numRunningQueries;
         // memLimitBytes is set by heartbeats instead of reports.

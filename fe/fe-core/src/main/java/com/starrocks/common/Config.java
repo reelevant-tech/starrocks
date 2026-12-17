@@ -3073,6 +3073,29 @@ public class Config extends ConfigBase {
     public static long prefer_replica_location_split_max_rows = 1000000;
 
     /**
+     * With prefer_replica_location, whether a query leaves its location when the backends there are hot, for a cooler
+     * location that has every tablet it reads. When false, every query keeps its location, and the metric
+     * replica_location_load_decisions only counts what the load would have changed.
+     */
+    @ConfField(mutable = true, comment = "Apply the load-aware location choice of prefer_replica_location; false only counts it")
+    public static boolean replica_location_load_balance = false;
+
+    /**
+     * A backend is hot for prefer_replica_location when it runs at least this many queries per CPU core, as reported to
+     * the leader every report_resource_usage_interval_ms plus the queries this Frontend sent it since. 0 ignores the
+     * running queries.
+     */
+    @ConfField(mutable = true, comment = "Running queries per BE core from which a BE is hot for prefer_replica_location")
+    public static double replica_location_hot_running_queries_per_core = 2.0;
+
+    /**
+     * A backend is hot for prefer_replica_location when its CPU use, in permille of its cores, reaches this value. Its
+     * loads and compactions count too. 0 ignores the CPU use.
+     */
+    @ConfField(mutable = true, comment = "BE CPU use, in permille, from which a BE is hot for prefer_replica_location")
+    public static int replica_location_hot_cpu_permille = 800;
+
+    /**
      * This will limit the max recursion depth of hash distribution pruner.
      * eg: where `a` in (5 elements) and `b` in (4 elements) and `c` in (3 elements) and `d` in (2 elements).
      * a/b/c/d are distribution columns, so the recursion depth will be 5 * 4 * 3 * 2 = 120, larger than 100,

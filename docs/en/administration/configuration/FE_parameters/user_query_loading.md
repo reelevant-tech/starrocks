@@ -274,6 +274,33 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Description: With `prefer_replica_location`, a query runs in the nearest location and reads the tablets that have no available replica there from the next locations. When the optimizer expects its scans to return more rows than this value from those tablets, the whole query moves to the nearest location that has an available replica of every tablet, so that these rows do not cross locations.
 - Introduced in: v4.2
 
+### `replica_location_load_balance`
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: With `prefer_replica_location`, whether a query leaves its location when the BEs there are hot, for a cooler location that has an available replica of every tablet it reads. A hot location sends a share of its queries that grows with its load: none at load 1, every one from load 1.5. When `false`, every query keeps its location, and the metric `replica_location_load_decisions` only counts what the load would have changed.
+- Introduced in: v4.2
+
+### `replica_location_hot_running_queries_per_core`
+
+- Default: 2.0
+- Type: Double
+- Unit: -
+- Is mutable: Yes
+- Description: A BE is hot for `prefer_replica_location` from this many running queries per CPU core: the queries it reported to the leader FE at its last resource usage report, plus those this FE sent it since. The leader FE passes the reports on to the other FEs every 500 ms. `0` ignores the running queries.
+- Introduced in: v4.2
+
+### `replica_location_hot_cpu_permille`
+
+- Default: 800
+- Type: Int
+- Unit: Permille
+- Is mutable: Yes
+- Description: A BE is hot for `prefer_replica_location` from this CPU use, in permille of its cores, loads and compactions included. `0` ignores the CPU use.
+- Introduced in: v4.2
+
 ### `default_mv_refresh_mode`
 
 - Default: pct
