@@ -177,12 +177,41 @@ public class BackendLoadTrackerTest {
         running.get(0).release();
         running.get(0).release();
         Assertions.assertEquals(63 / 64.0, tracker.loadOf(1L), 1e-9);
-        // A report taken after they started counts the queries that still run itself: they no longer add to it.
+        // A report taken after they started counts the queries that still run itself: they no longer add to it, and
+        // once they end, they no longer count in it.
         now[0] += 1000;
         Assertions.assertTrue(tracker.take(1L, report(63, 0), now[0]));
         Assertions.assertEquals(63 / 64.0, tracker.loadOf(1L), 1e-9);
+        now[0] += 10;
         running.forEach(BackendLoadTracker.Inflight::release);
-        Assertions.assertEquals(63 / 64.0, tracker.loadOf(1L), 1e-9);
+        Assertions.assertEquals(0.0, tracker.loadOf(1L), 1e-9);
+    }
+
+    @Test
+    public void testASteadyStreamOfShortQueriesCountsOnce() {
+        long[] now = {100_000};
+        Backend backend = new Backend(1L, "127.0.0.1", 9050);
+        backend.setCpuCores(32);
+        BackendLoadTracker tracker = new BackendLoadTracker(id -> id == 1L ? backend : null, () -> now[0]);
+        // This frontend keeps 32 queries of 20 ms in flight on the backend, which reports them at 100,010 ms.
+        List<BackendLoadTracker.Inflight> running = new ArrayList<>();
+        for (int i = 0; i < 32; i++) {
+            running.add(tracker.track(List.of(1L)));
+        }
+        now[0] = 100_010;
+        Assertions.assertTrue(tracker.take(1L, report(32, 0), now[0]));
+        // 500 ms later the backend has run 25 rounds of them: still 32 at a time, load 0.5, and not 32 in the report
+        // plus 32 started since.
+        for (int round = 0; round < 25; round++) {
+            now[0] += 20;
+            running.forEach(BackendLoadTracker.Inflight::release);
+            running.clear();
+            for (int i = 0; i < 32; i++) {
+                running.add(tracker.track(List.of(1L)));
+            }
+        }
+        Assertions.assertEquals(0.5, tracker.loadOf(1L), 1e-9);
+        running.forEach(BackendLoadTracker.Inflight::release);
     }
 
     @Test
@@ -203,11 +232,82 @@ public class BackendLoadTrackerTest {
         now[0] += 500;
         Assertions.assertTrue(tracker.take(1L, report(0, 0), now[0] - 600));
         Assertions.assertEquals(0.5, tracker.loadOf(1L), 1e-9);
-        // A report taken after they started counts them itself.
+        // A report taken after they started counts them itself; once they end, they no longer count in it.
         Assertions.assertTrue(tracker.take(1L, report(32, 0), now[0] - 100));
         Assertions.assertEquals(0.5, tracker.loadOf(1L), 1e-9);
         running.forEach(BackendLoadTracker.Inflight::release);
-        Assertions.assertEquals(0.5, tracker.loadOf(1L), 1e-9);
+        Assertions.assertEquals(0.0, tracker.loadOf(1L), 1e-9);
+    }
+
+    @Test
+    public void testAReportCountsNoQueryTwice() {
+        long[] now = {100_000};
+        Backend backend = new Backend(1L, "127.0.0.1", 9050);
+        backend.setCpuCores(32);
+        BackendLoadTracker tracker = new BackendLoadTracker(id -> id == 1L ? backend : null, () -> now[0]);
+        Assertions.assertTrue(tracker.take(1L, report(0, 0), now[0]));
+        List<BackendLoadTracker.Inflight> running = new ArrayList<>();
+        // 48 queries start at 100,010 ms, 8 at 100,095 ms and 16 at 100,120 ms.
+        long[] startMs = {100_010, 100_095, 100_120};
+        int[] started = {48, 8, 16};
+        for (int s = 0; s < startMs.length; s++) {
+            now[0] = startMs[s];
+            for (int i = 0; i < started[s]; i++) {
+                running.add(tracker.track(List.of(1L)));
+            }
+        }
+        now[0] = 100_600;
+        // A report the backend took at 100,090 ms counts the first 48 itself; the others started after it, in the same
+        // 100 ms or later, and add to it.
+        Assertions.assertTrue(tracker.take(1L, report(48, 0), 100_090));
+        Assertions.assertEquals((48 + 8 + 16) / 64.0, tracker.loadOf(1L), 1e-9);
+        // Reports at 100,099 and 100,100 ms count the first 56: only the last 16 add to them.
+        Assertions.assertTrue(tracker.take(1L, report(56, 0), 100_099));
+        Assertions.assertEquals((56 + 16) / 64.0, tracker.loadOf(1L), 1e-9);
+        Assertions.assertTrue(tracker.take(1L, report(56, 0), 100_100));
+        Assertions.assertEquals((56 + 16) / 64.0, tracker.loadOf(1L), 1e-9);
+        running.forEach(BackendLoadTracker.Inflight::release);
+    }
+
+    @Test
+    public void testAReportIsCorrectedByTheChangesFromItsMillisecondOn() {
+        long[] now = {100_000};
+        Backend backend = new Backend(1L, "127.0.0.1", 9050);
+        backend.setCpuCores(32);
+        BackendLoadTracker tracker = new BackendLoadTracker(id -> id == 1L ? backend : null, () -> now[0]);
+        List<BackendLoadTracker.Inflight> first = new ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+            first.add(tracker.track(List.of(1L)));
+        }
+        // At 100,050 ms, 3 of the 8 end, 4 queries start, and one starts and ends.
+        now[0] = 100_050;
+        first.subList(0, 3).forEach(BackendLoadTracker.Inflight::release);
+        List<BackendLoadTracker.Inflight> second = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            second.add(tracker.track(List.of(1L)));
+        }
+        tracker.track(List.of(1L)).release();
+        // A report the backend took as that millisecond began holds the 8: the changes from it on give the 9 that run.
+        Assertions.assertTrue(tracker.take(1L, report(8, 0), now[0]));
+        Assertions.assertEquals(9 / 64.0, tracker.loadOf(1L), 1e-9);
+        first.forEach(BackendLoadTracker.Inflight::release);
+        second.forEach(BackendLoadTracker.Inflight::release);
+    }
+
+    @Test
+    public void testTheGaugesOfAGoneBackendAreUnknown() {
+        long[] now = {100_000};
+        Backend backend = new Backend(1L, "127.0.0.1", 9050);
+        backend.setCpuCores(8);
+        boolean[] present = {true};
+        BackendLoadTracker tracker =
+                new BackendLoadTracker(id -> id == 1L && present[0] ? backend : null, () -> now[0]);
+        Assertions.assertTrue(tracker.take(1L, report(8, 500), now[0]));
+        now[0] += 100;
+        Assertions.assertArrayEquals(new double[] {0.625, 8, 500, 100}, tracker.gaugeValues(1L), 1e-9);
+        present[0] = false;
+        Assertions.assertArrayEquals(new double[] {-1, -1, -1, -1}, tracker.gaugeValues(1L), 1e-9);
+        Assertions.assertArrayEquals(new double[] {-1, -1, -1, -1}, tracker.gaugeValues(2L), 1e-9);
     }
 
     @Test

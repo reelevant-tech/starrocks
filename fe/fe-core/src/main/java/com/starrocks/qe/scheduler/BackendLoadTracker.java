@@ -48,6 +48,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.function.DoubleSupplier;
 import java.util.function.LongFunction;
 import java.util.function.LongSupplier;
@@ -59,9 +60,11 @@ import java.util.function.LongSupplier;
  * The leader passes the latest reports on to the other frontends through updateResourceUsage, which did nothing since
  * 3.2, with their age, so that every frontend judges with the same data. This class keeps the reports itself and not in
  * ComputeNode: the query queue and MemoryAdmissionGate read the usage there, and a follower must keep seeing no fresh
- * report, as without this class. To a report, a frontend adds the queries it sent to the backend since the report was
- * taken and whose execution has not ended: without them, every frontend would keep sending its queries to the backend
- * that looked idle a second ago. A later report counts them itself.
+ * report, as without this class. To a report, a frontend adds how its own queries in flight on the backend changed
+ * since the backend took it: the queries it sent since, which the report cannot count, minus those whose execution
+ * ended since, which it may still count. Without the first, every frontend would keep sending its queries to the
+ * backend that looked idle a second ago; without the second, a frontend that sends a backend its queries would count
+ * them twice, in the report and on its own.
  *
  * <p>The load of a backend is the larger of its running queries over replica_location_hot_running_queries_per_core
  * times its cores, and of its CPU use over replica_location_hot_cpu_permille. From 1, the backend is hot.
@@ -86,8 +89,8 @@ public class BackendLoadTracker implements ReplicaLocationPreference.LoadView {
     // replica_location_load_decisions keeps this many label sets at most; the next ones count with from and to "other".
     static final int MAX_DECISION_COUNTERS = 256;
     static final String OTHER_LOCATION = "other";
-    // The queries in flight are counted by the slice of time in which they started.
-    static final long SLICE_MS = 100;
+    // The changes of the queries in flight are counted by the slice of time they happen in, and by millisecond inside it.
+    static final int SLICE_MS = 100;
 
     /**
      * What the backend load did to the location of a query: nothing, because the nearest location is not hot (LOCAL)
@@ -116,22 +119,38 @@ public class BackendLoadTracker implements ReplicaLocationPreference.LoadView {
     }
 
     /**
-     * A query counted on the backends it runs on, until its execution ends or a report taken after its start.
+     * How the queries in flight from this frontend on a backend changed in one SLICE_MS of time: the queries that
+     * started minus those whose execution ended, in all and by millisecond.
+     */
+    private static final class Slice {
+        private final AtomicInteger total = new AtomicInteger();
+        private final AtomicIntegerArray byMs = new AtomicIntegerArray(SLICE_MS);
+
+        void change(int ms, int delta) {
+            byMs.addAndGet(ms, delta);
+            total.addAndGet(delta);
+        }
+    }
+
+    /**
+     * A query counted on the backends it runs on until its execution ends.
      */
     public static final class Inflight {
-        private final List<AtomicInteger> counters;
+        private final BackendLoadTracker tracker;
+        private final List<Long> backendIds;
         private final AtomicBoolean released = new AtomicBoolean();
 
-        private Inflight(List<AtomicInteger> counters) {
-            this.counters = counters;
+        private Inflight(BackendLoadTracker tracker, List<Long> backendIds) {
+            this.tracker = tracker;
+            this.backendIds = backendIds;
         }
 
         /**
-         * The query finished: it no longer counts. Only the first call counts.
+         * The execution of the query ended: it no longer counts. Only the first call counts.
          */
         public void release() {
             if (released.compareAndSet(false, true)) {
-                counters.forEach(AtomicInteger::decrementAndGet);
+                tracker.change(backendIds, -1);
             }
         }
     }
@@ -145,8 +164,8 @@ public class BackendLoadTracker implements ReplicaLocationPreference.LoadView {
     private final LongFunction<ComputeNode> nodes;
     private final LongSupplier clock;
     private final Map<Long, Usage> usages = new ConcurrentHashMap<>();
-    // Per backend, the queries this frontend sent it and whose execution has not ended, by the slice they started in.
-    private final Map<Long, ConcurrentSkipListMap<Long, AtomicInteger>> inflightBySlice = new ConcurrentHashMap<>();
+    // Per backend, how the queries in flight from this frontend changed, by the slice of time of each change.
+    private final Map<Long, ConcurrentSkipListMap<Long, Slice>> changesBySlice = new ConcurrentHashMap<>();
     private final Map<Long, Report> toPublish = new ConcurrentHashMap<>();
     private final Map<String, LongCounterMetric> decisionCounters = new ConcurrentHashMap<>();
     private final Map<Long, Boolean> gauges = new ConcurrentHashMap<>();
@@ -215,18 +234,18 @@ public class BackendLoadTracker implements ReplicaLocationPreference.LoadView {
     }
 
     /**
-     * @return the load of a backend from its last report and the queries sent to it since the report was taken that
-     * still run, NaN without a report from the last MAX_REPORT_AGE_MS
+     * @return the load of a backend from its last report and how the queries in flight from this frontend changed
+     * since it was taken, NaN without a report from the last MAX_REPORT_AGE_MS
      */
     @VisibleForTesting
-    static double load(Usage usage, int cores, int runningSinceReport, long nowMs) {
+    static double load(Usage usage, int cores, int changeSinceReport, long nowMs) {
         if (usage == null || nowMs - usage.reportMs() > MAX_REPORT_AGE_MS) {
             return Double.NaN;
         }
         double load = 0;
         double perCore = Config.replica_location_hot_running_queries_per_core;
         if (perCore > 0) {
-            load = (usage.runningQueries() + runningSinceReport) / (perCore * Math.max(1, cores));
+            load = running(usage, changeSinceReport) / (perCore * Math.max(1, cores));
         }
         int cpuPermille = Config.replica_location_hot_cpu_permille;
         if (cpuPermille > 0) {
@@ -235,20 +254,33 @@ public class BackendLoadTracker implements ReplicaLocationPreference.LoadView {
         return load;
     }
 
+    private static int running(Usage usage, int changeSinceReport) {
+        return Math.max(0, usage.runningQueries() + changeSinceReport);
+    }
+
     /**
-     * @return the queries sent to a backend whose execution has not ended and that started from the slice of a report
-     * on, which the report cannot count; those of that slice may have started a little before it
+     * @return how the queries in flight from this frontend on a backend changed since a report was taken: the queries
+     * that started from the millisecond of the report on, minus those whose execution ended from it on. The backend
+     * takes its report at any instant of that millisecond, so that its starts and its ends count alike: the error has
+     * no bias, whichever of them the report holds.
      */
-    private int runningSince(long backendId, long reportMs) {
-        ConcurrentSkipListMap<Long, AtomicInteger> bySlice = inflightBySlice.get(backendId);
+    private int changeSince(long backendId, long reportMs) {
+        ConcurrentSkipListMap<Long, Slice> bySlice = changesBySlice.get(backendId);
         if (bySlice == null) {
             return 0;
         }
-        int running = 0;
-        for (AtomicInteger started : bySlice.tailMap(reportMs / SLICE_MS, true).values()) {
-            running += started.get();
+        long first = reportMs / SLICE_MS;
+        int change = 0;
+        Slice cut = bySlice.get(first);
+        if (cut != null) {
+            for (int ms = (int) (reportMs % SLICE_MS); ms < SLICE_MS; ms++) {
+                change += cut.byMs.get(ms);
+            }
         }
-        return running;
+        for (Slice later : bySlice.tailMap(first, false).values()) {
+            change += later.total.get();
+        }
+        return change;
     }
 
     @Override
@@ -258,31 +290,35 @@ public class BackendLoadTracker implements ReplicaLocationPreference.LoadView {
         if (node == null || usage == null) {
             return Double.NaN;
         }
-        return load(usage, node.getCpuCores(), runningSince(backendId, usage.reportMs()), clock.getAsLong());
+        return load(usage, node.getCpuCores(), changeSince(backendId, usage.reportMs()), clock.getAsLong());
     }
 
     /**
-     * Counts a query on the backends it runs on, until its execution ends, or until a report taken after its start,
-     * which counts it itself.
+     * Counts a query on the backends it runs on until its execution ends.
      *
      * @return what to release when the execution ends
      */
     public Inflight track(Collection<Long> backendIds) {
-        long slice = clock.getAsLong() / SLICE_MS;
-        List<AtomicInteger> counters = new ArrayList<>();
+        List<Long> tracked = new ArrayList<>();
         for (long backendId : new HashSet<>(backendIds)) {
-            if (nodes.apply(backendId) == null) {
-                continue;
+            if (nodes.apply(backendId) != null) {
+                tracked.add(backendId);
             }
-            ConcurrentSkipListMap<Long, AtomicInteger> bySlice =
-                    inflightBySlice.computeIfAbsent(backendId, id -> new ConcurrentSkipListMap<>());
-            // A report recent enough to count is taken after the queries of the older slices started: it counts them.
-            bySlice.headMap(slice - MAX_REPORT_AGE_MS / SLICE_MS - 1).clear();
-            AtomicInteger started = bySlice.computeIfAbsent(slice, s -> new AtomicInteger());
-            started.incrementAndGet();
-            counters.add(started);
         }
-        return new Inflight(counters);
+        change(tracked, 1);
+        return new Inflight(this, tracked);
+    }
+
+    private void change(List<Long> backendIds, int delta) {
+        long now = clock.getAsLong();
+        long slice = now / SLICE_MS;
+        for (long backendId : backendIds) {
+            ConcurrentSkipListMap<Long, Slice> bySlice =
+                    changesBySlice.computeIfAbsent(backendId, id -> new ConcurrentSkipListMap<>());
+            // A report recent enough to count was taken after the changes of the older slices: it counts them.
+            bySlice.headMap(slice - MAX_REPORT_AGE_MS / SLICE_MS - 1).clear();
+            bySlice.computeIfAbsent(slice, s -> new Slice()).change((int) (now % SLICE_MS), delta);
+        }
     }
 
     /**
@@ -351,28 +387,32 @@ public class BackendLoadTracker implements ReplicaLocationPreference.LoadView {
         }
         long id = backend.getId();
         String host = backend.getHost();
-        // An unknown value is -1: NaN is no number in the JSON of the metrics.
         addGauge(id, host, "backend_load", MetricUnit.NOUNIT,
-                "load of the backend for prefer_replica_location, hot from 1, -1 without a recent report", () -> {
-                    double load = loadOf(id);
-                    return Double.isNaN(load) ? -1 : load;
-                });
+                "load of the backend for prefer_replica_location, hot from 1, -1 without a recent report",
+                () -> gaugeValues(id)[0]);
         addGauge(id, host, "backend_running_queries", MetricUnit.NOUNIT,
-                "queries running on the backend at its last report, plus those this frontend sent it since that still run",
-                () -> {
-                    Usage usage = usages.get(id);
-                    return usage == null ? -1 : usage.runningQueries() + runningSince(id, usage.reportMs());
-                });
+                "queries running on the backend at its last report, plus the change of those in flight from this frontend since",
+                () -> gaugeValues(id)[1]);
         addGauge(id, host, "backend_cpu_used_permille", MetricUnit.NOUNIT,
-                "CPU use of the backend at its last report, in permille of its cores", () -> {
-                    Usage usage = usages.get(id);
-                    return usage == null ? -1 : usage.cpuUsedPermille();
-                });
+                "CPU use of the backend at its last report, in permille of its cores", () -> gaugeValues(id)[2]);
         addGauge(id, host, "backend_load_report_age_ms", MetricUnit.MILLISECONDS,
-                "age of the last resource usage report of the backend on this frontend, -1 without any", () -> {
-                    Usage usage = usages.get(id);
-                    return usage == null ? -1 : clock.getAsLong() - usage.reportMs();
-                });
+                "age of the last resource usage report of the backend on this frontend, -1 without any",
+                () -> gaugeValues(id)[3]);
+    }
+
+    /**
+     * @return the load of a backend, its running queries, its CPU use and the age of its report, -1 for what is unknown
+     * or when the backend is gone: NaN is no number in the JSON of the metrics
+     */
+    @VisibleForTesting
+    double[] gaugeValues(long backendId) {
+        Usage usage = nodes.apply(backendId) == null ? null : usages.get(backendId);
+        if (usage == null) {
+            return new double[] {-1, -1, -1, -1};
+        }
+        double load = loadOf(backendId);
+        return new double[] {Double.isNaN(load) ? -1 : load, running(usage, changeSince(backendId, usage.reportMs())),
+                usage.cpuUsedPermille(), clock.getAsLong() - usage.reportMs()};
     }
 
     private static void addGauge(long backendId, String host, String name, MetricUnit unit, String description,

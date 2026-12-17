@@ -288,7 +288,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Type: Double
 - Unit: -
 - Is mutable: Yes
-- Description: A BE is hot for `prefer_replica_location` from this many running queries per CPU core: the queries it reported to the leader FE at its last resource usage report, plus those this FE sent it since and that still run. The leader FE passes the reports on to the other FEs every 500 ms. `0` ignores the running queries.
+- Description: A BE is hot for `prefer_replica_location` from this many running queries per CPU core: the queries it reported to the leader FE at its last resource usage report, plus those this FE sent it since, minus those of this FE whose execution ended since. The leader FE passes the reports on to the other FEs every 500 ms. `0` ignores the running queries.
 - Introduced in: v4.2
 
 ### `replica_location_hot_cpu_permille`

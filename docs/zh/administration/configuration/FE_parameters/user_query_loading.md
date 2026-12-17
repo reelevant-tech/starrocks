@@ -288,7 +288,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Double
 - 单位: -
 - 是否可变: Yes
-- 描述: 当 BE 每个 CPU 核运行的查询数达到该值时，`prefer_replica_location` 视其为过热：即该 BE 最近一次向 Leader FE 上报资源使用时运行中的查询数，加上该 FE 此后发往它且仍在运行的查询数。Leader FE 每 500 毫秒将这些上报转发给其他 FE。设为 `0` 则忽略运行中的查询数。
+- 描述: 当 BE 每个 CPU 核运行的查询数达到该值时，`prefer_replica_location` 视其为过热：即该 BE 最近一次向 Leader FE 上报资源使用时运行中的查询数，加上该 FE 此后发往它的查询数，减去该 FE 此后执行结束的查询数。Leader FE 每 500 毫秒将这些上报转发给其他 FE。设为 `0` 则忽略运行中的查询数。
 - 引入版本: v4.2
 
 ### `replica_location_hot_cpu_permille`

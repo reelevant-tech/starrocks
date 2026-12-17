@@ -50,7 +50,7 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 ## `backend_running_queries`
 
 - 単位: カウント
-- 説明: ある BE の直近のリソース使用状況レポート時点で実行中のクエリ数に、この FE がその後その BE に送り、まだ実行中のクエリ数を加えた値です。ラベル: `backend_id`、`host`。
+- 説明: ある BE の直近のリソース使用状況レポート時点で実行中のクエリ数に、この FE がその後その BE に送ったクエリ数を加え、その後この FE で実行が終わったクエリ数を引いた値です。ラベル: `backend_id`、`host`。
 
 ## `base_compaction_task_byte_per_second`
 
