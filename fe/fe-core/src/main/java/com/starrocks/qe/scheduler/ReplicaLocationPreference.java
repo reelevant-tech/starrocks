@@ -18,6 +18,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Multimap;
 import com.starrocks.clone.TabletChecker;
 import com.starrocks.common.Config;
+import com.starrocks.common.Pair;
 import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.qe.ConnectContext;
@@ -56,10 +57,14 @@ import java.util.stream.Collectors;
  * rows from such tablets does the query move to the nearest tier that has every tablet.
  *
  * <p>The tier also follows the load of the backends, as {@link BackendLoadTracker} sees it: a share of the queries of a
- * hot tier moves to a cooler tier that has every tablet, when replica_location_load_balance is true; otherwise the
- * load only counts what it would have changed. Inside a tier, the least loaded backends come first.
+ * hot tier moves to a cooler tier that has every tablet, and the least loaded backends of a tier come first, when
+ * replica_location_load_balance is true. Otherwise the load only counts what it would have changed, and the backends
+ * keep the order of the locations alone.
  */
 public class ReplicaLocationPreference {
+    // The name of a tier that matches no backend.
+    static final String NO_BACKEND = "none";
+
     private final List<String> tierNames;
     private final List<Set<Long>> tiers;
     private final LoadView loadView;
@@ -85,12 +90,6 @@ public class ReplicaLocationPreference {
          * @return the load of the backend, hot from 1, NaN when unknown
          */
         double loadOf(long backendId);
-
-        /**
-         * Counts a query sent to backends until their next load report.
-         */
-        default void noteSent(Collection<Long> backendIds) {
-        }
 
         default void count(Decision decision, boolean applied, String from, String to) {
         }
@@ -132,14 +131,32 @@ public class ReplicaLocationPreference {
             return null;
         }
         List<Backend> backends = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().getBackends();
+        List<String> names = new ArrayList<>();
         List<Set<Long>> tiers = new ArrayList<>();
         for (String location : locations) {
             Multimap<String, String> required = PropertyAnalyzer.analyzeLocationStringToMap(location);
-            tiers.add(backends.stream()
+            List<Backend> matched = backends.stream()
                     .filter(backend -> TabletChecker.isLocationMatch(required, backend.getSingleLevelLocationKV()))
-                    .map(Backend::getId).collect(Collectors.toCollection(LinkedHashSet::new)));
+                    .collect(Collectors.toList());
+            names.add(locationsOf(matched));
+            tiers.add(matched.stream().map(Backend::getId).collect(Collectors.toCollection(LinkedHashSet::new)));
         }
-        return new ReplicaLocationPreference(locations, tiers, loadView);
+        return new ReplicaLocationPreference(names, tiers, loadView);
+    }
+
+    /**
+     * @return the name of a tier: the locations of its backends, sorted, or NO_BACKEND. A tier is named by the backends
+     * it has, whatever the session wrote, so that the metrics have as many names as the cluster has locations.
+     */
+    @VisibleForTesting
+    static String locationsOf(Collection<Backend> backends) {
+        if (backends.isEmpty()) {
+            return NO_BACKEND;
+        }
+        return backends.stream().map(backend -> {
+            Pair<String, String> location = backend.getSingleLevelLocationKV();
+            return location == null ? BackendLatencyProber.NO_LOCATION : location.first + ":" + location.second;
+        }).distinct().sorted().collect(Collectors.joining(","));
     }
 
     /**
@@ -150,16 +167,38 @@ public class ReplicaLocationPreference {
      * an available replica of every tablet, if there is one, so that these rows do not cross locations.
      */
     public void prepare(Collection<Scan> scans, Predicate<Long> isAvailable) {
+        backendLoads = snapshotLoads();
         int total = 0;
         int[] covered = new int[tiers.size()];
+        // The load of every tier for the query: of the most loaded of the backends that would read its tablets there,
+        // the least loaded available replica of each tablet. NaN when one of them has no known load.
+        double[] tierLoads = new double[tiers.size()];
         for (Scan scan : scans) {
             for (TScanRangeLocations range : scan.ranges()) {
                 total++;
                 for (int tier = 0; tier < tiers.size(); tier++) {
-                    if (isCovered(range, tier, isAvailable)) {
+                    boolean found = false;
+                    double least = Double.NaN;
+                    for (TScanRangeLocation location : range.getLocations()) {
+                        long backendId = location.getBackend_id();
+                        if (tiers.get(tier).contains(backendId) && isAvailable.test(backendId)) {
+                            found = true;
+                            double load = backendLoads.getOrDefault(backendId, Double.NaN);
+                            if (!Double.isNaN(load) && (Double.isNaN(least) || load < least)) {
+                                least = load;
+                            }
+                        }
+                    }
+                    if (found) {
                         covered[tier]++;
+                        tierLoads[tier] = Double.isNaN(least) ? Double.NaN : Math.max(tierLoads[tier], least);
                     }
                 }
+            }
+        }
+        for (int tier = 0; tier < tiers.size(); tier++) {
+            if (covered[tier] == 0) {
+                tierLoads[tier] = Double.NaN;
             }
         }
         chosenTier = 0;
@@ -178,11 +217,8 @@ public class ReplicaLocationPreference {
                 }
             }
         }
-        if (total > 0) {
-            backendLoads = snapshotLoads();
-            if (tiers.size() > 1) {
-                chooseByLoad(covered, total, isAvailable);
-            }
+        if (total > 0 && tiers.size() > 1) {
+            chooseByLoad(covered, total, tierLoads);
         }
         tabletCount = total;
         coveredCount = tiers.isEmpty() ? 0 : covered[chosenTier];
@@ -209,47 +245,19 @@ public class ReplicaLocationPreference {
      * Lets the load of the backends move the query out of a hot tier when replica_location_load_balance is true;
      * counts in either case what the load did, or would have done.
      */
-    private void chooseByLoad(int[] covered, int total, Predicate<Long> isAvailable) {
-        double[] loads = new double[tiers.size()];
+    private void chooseByLoad(int[] covered, int total, double[] tierLoads) {
         boolean[] complete = new boolean[tiers.size()];
         for (int tier = 0; tier < tiers.size(); tier++) {
-            loads[tier] = tierLoad(tier, isAvailable);
             complete[tier] = covered[tier] == total;
         }
-        Choice choice = BackendLoadTracker.choose(chosenTier, loads, complete, ThreadLocalRandom.current().nextDouble());
+        Choice choice =
+                BackendLoadTracker.choose(chosenTier, tierLoads, complete, ThreadLocalRandom.current().nextDouble());
         boolean applied = Config.replica_location_load_balance;
         loadDecision = choice.decision();
         loadView.count(choice.decision(), applied, tierNames.get(chosenTier), tierNames.get(choice.tier()));
         if (applied) {
             chosenTier = choice.tier();
         }
-        leastLoaded(chosenTier, isAvailable).ifPresent(backendId -> loadView.noteSent(List.of(backendId)));
-    }
-
-    /**
-     * @return the load of the least loaded available backend of a tier, NaN when none has a known load
-     */
-    private double tierLoad(int tier, Predicate<Long> isAvailable) {
-        double min = Double.NaN;
-        for (long backendId : tiers.get(tier)) {
-            double load = isAvailable.test(backendId) ? backendLoads.getOrDefault(backendId, Double.NaN) : Double.NaN;
-            if (!Double.isNaN(load) && (Double.isNaN(min) || load < min)) {
-                min = load;
-            }
-        }
-        return min;
-    }
-
-    private OptionalLong leastLoaded(int tier, Predicate<Long> isAvailable) {
-        OptionalLong best = OptionalLong.empty();
-        double bestLoad = Double.POSITIVE_INFINITY;
-        for (long backendId : tiers.get(tier)) {
-            if (isAvailable.test(backendId) && (best.isEmpty() || sortableLoad(backendId) < bestLoad)) {
-                best = OptionalLong.of(backendId);
-                bestLoad = sortableLoad(backendId);
-            }
-        }
-        return best;
     }
 
     /**
@@ -326,8 +334,9 @@ public class ReplicaLocationPreference {
                 best.add(candidate);
             }
         }
-        // The least loaded backends of the tier first: the backend selector takes the first of equally used ones.
-        if (best.size() > 1) {
+        // With replica_location_load_balance, the least loaded backends of the tier first: the backend selector takes the
+        // first of equally used ones. Without it, they keep the order of the locations alone.
+        if (best.size() > 1 && Config.replica_location_load_balance) {
             best.sort(Comparator.comparingDouble(candidate -> sortableLoad(backendId.applyAsLong(candidate))));
         }
         return best;

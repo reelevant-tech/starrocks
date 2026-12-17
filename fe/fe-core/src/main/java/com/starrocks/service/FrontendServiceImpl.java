@@ -2781,8 +2781,10 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     @Override
     public TUpdateResourceUsageResponse updateResourceUsage(TUpdateResourceUsageRequest request) throws TException {
         if (request.isSetBackend_id() && request.isSetResource_usage()) {
-            GlobalStateMgr.getCurrentState().getBackendLoadTracker()
-                    .applyPublished(request.getBackend_id(), request.getResource_usage());
+            TNetworkAddress client = getClientAddr();
+            GlobalStateMgr.getCurrentState().getBackendLoadTracker().applyPublished(request.getBackend_id(),
+                    request.getResource_usage(), request.isSetReport_age_ms() ? request.getReport_age_ms() : 0,
+                    client == null ? null : client.getHostname());
         }
         TUpdateResourceUsageResponse res = new TUpdateResourceUsageResponse();
         TStatus status = new TStatus(TStatusCode.OK);
