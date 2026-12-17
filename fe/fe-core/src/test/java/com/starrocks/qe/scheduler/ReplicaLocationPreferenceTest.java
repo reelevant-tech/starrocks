@@ -335,6 +335,30 @@ public class ReplicaLocationPreferenceTest {
     }
 
     @Test
+    public void testAHotBackendReadsNothingThatACoolerOneOfItsTierHas() {
+        boolean apply = Config.replica_location_load_balance;
+        try {
+            Config.replica_location_load_balance = true;
+            // Tier b takes the query from the hot backend 1 for its idle backend 3: its hot backend 2 reads none of the
+            // tablets, which the backend selector would otherwise spread over 2 and 3.
+            RecordingLoad load = new RecordingLoad(Map.of(1L, 1.5, 2L, 2.0, 3L, 0.0));
+            ReplicaLocationPreference preference = tiers(load);
+            preference.prepare(scans(List.of(range(1, 2, 3), range(1, 2, 3))), ALL_AVAILABLE);
+            Assertions.assertEquals("b", preference.getChosenTierName());
+            Assertions.assertEquals(List.of("spill applied=true a->b"), load.counted);
+            Assertions.assertEquals(List.of(3L), preferred(preference, range(1, 2, 3), ALL_AVAILABLE));
+            Assertions.assertEquals(List.of(3L), preference.preferBackends(List.of(2L, 3L), ALL_AVAILABLE));
+            // When every backend of the tier that has the tablet is hot, they all read it, the least loaded first.
+            load = new RecordingLoad(Map.of(1L, 0.5, 2L, 2.0, 3L, 1.2));
+            preference = tiers(load);
+            preference.prepare(scans(List.of(range(2, 3))), ALL_AVAILABLE);
+            Assertions.assertEquals(List.of(3L, 2L), preferred(preference, range(2, 3), ALL_AVAILABLE));
+        } finally {
+            Config.replica_location_load_balance = apply;
+        }
+    }
+
+    @Test
     public void testObservedLoadKeepsTheOrderOfTheBackends() {
         boolean apply = Config.replica_location_load_balance;
         try {

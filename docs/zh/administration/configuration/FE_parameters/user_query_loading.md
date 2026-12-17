@@ -279,7 +279,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Boolean
 - 单位: -
 - 是否可变: Yes
-- 描述: 使用 `prefer_replica_location` 时，当所在 Location 的 BE 过热时，查询是否转移到更空闲、且对其读取的每个 Tablet 都有可用副本的 Location。过热的 Location 转移的查询比例随负载增长：负载为 1 时不转移，从 1.5 起全部转移。在同一 Location 内，负载最低的 BE 优先。为 `false` 时，所有查询保留原 Location，其 BE 顺序也保持不变，指标 `replica_location_load_decisions` 仅统计负载本会产生的变化。
+- 描述: 使用 `prefer_replica_location` 时，当所在 Location 的 BE 过热时，查询是否转移到更空闲、且对其读取的每个 Tablet 都有可用副本的 Location。过热的 Location 转移的查询比例随负载增长：负载为 1 时不转移，从 1.5 起全部转移。在同一 Location 内，只有当拥有该 Tablet 的 BE 都过热时，过热的 BE 才会读取它，且负载最低的 BE 优先。为 `false` 时，所有查询保留原 Location，其 BE 顺序也保持不变，指标 `replica_location_load_decisions` 仅统计负载本会产生的变化。
 - 引入版本: v4.2
 
 ### `replica_location_hot_running_queries_per_core`

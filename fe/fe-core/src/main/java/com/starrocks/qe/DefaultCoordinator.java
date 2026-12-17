@@ -541,14 +541,15 @@ public class DefaultCoordinator extends Coordinator {
             jobSpec.getSlotProvider().cancelSlotRequirement(slot);
             jobSpec.getSlotProvider().releaseSlot(slot);
         }
+        // The query no longer runs on its backends, even while its profile is still awaited.
+        if (inflight != null) {
+            inflight.release();
+        }
     }
 
     @Override
     public void onFinished() {
         onReleaseSlots();
-        if (inflight != null) {
-            inflight.release();
-        }
         // for async profile, if Be doesn't report profile in time, we upload the most complete profile
         // into profile Manager here. IN other case, queryProfile.finishAllInstances just do nothing here
         queryProfile.finishAllInstances(Status.OK);

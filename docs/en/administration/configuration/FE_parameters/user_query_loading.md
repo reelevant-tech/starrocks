@@ -279,7 +279,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Type: Boolean
 - Unit: -
 - Is mutable: Yes
-- Description: With `prefer_replica_location`, whether a query leaves its location when the BEs there are hot, for a cooler location that has an available replica of every tablet it reads. A hot location sends a share of its queries that grows with its load: none at load 1, every one from load 1.5. Inside a location, the least loaded BEs come first. When `false`, every query keeps its location and its BEs keep their order, and the metric `replica_location_load_decisions` only counts what the load would have changed.
+- Description: With `prefer_replica_location`, whether a query leaves its location when the BEs there are hot, for a cooler location that has an available replica of every tablet it reads. A hot location sends a share of its queries that grows with its load: none at load 1, every one from load 1.5. Inside a location, a hot BE reads a tablet only when every BE there that has it is hot, and the least loaded BEs come first. When `false`, every query keeps its location and its BEs keep their order, and the metric `replica_location_load_decisions` only counts what the load would have changed.
 - Introduced in: v4.2
 
 ### `replica_location_hot_running_queries_per_core`
