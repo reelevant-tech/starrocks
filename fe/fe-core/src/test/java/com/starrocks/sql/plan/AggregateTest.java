@@ -3508,4 +3508,32 @@ public class AggregateTest extends PlanTestBase {
         assertContains(plan, "output: sum(2: v2), max(3: v3)");
         assertContains(plan, "named_struct('a', 4: sum, 'b', 5: max).a");
     }
+
+    @Test
+    public void testLocalAggLimitIsNotAppliedBeforeHaving() throws Exception {
+        // The HAVING predicate is evaluated by the global aggregation, so a local aggregation that stops
+        // after LIMIT groups may hand over only groups that HAVING then filters out
+        int stage = connectContext.getSessionVariable().getNewPlannerAggStage();
+        boolean eliminateAgg = connectContext.getSessionVariable().isEnableEliminateAgg();
+        connectContext.getSessionVariable().setNewPlanerAggStage(2);
+        connectContext.getSessionVariable().setEnableEliminateAgg(true);
+        try {
+            // max(v1) grouped by v1 is eliminated, so the aggregation is a plain GROUP BY with a HAVING
+            String plan = getFragmentPlan("select v1 from t0 group by v1 having max(v1) = 2 limit 1");
+            assertContains(plan, "having: 1: v1 = 2");
+            assertContains(plan, "1:AGGREGATE (update serialize)\n" +
+                    "  |  STREAMING\n" +
+                    "  |  group by: 1: v1\n" +
+                    "  |  \n");
+            // without a HAVING the local aggregation still stops early
+            plan = getFragmentPlan("select v1 from t0 group by v1 limit 1");
+            assertContains(plan, "1:AGGREGATE (update serialize)\n" +
+                    "  |  STREAMING\n" +
+                    "  |  group by: 1: v1\n" +
+                    "  |  limit: 1");
+        } finally {
+            connectContext.getSessionVariable().setNewPlanerAggStage(stage);
+            connectContext.getSessionVariable().setEnableEliminateAgg(eliminateAgg);
+        }
+    }
 }
