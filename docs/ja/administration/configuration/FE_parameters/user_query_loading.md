@@ -271,7 +271,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Boolean
 - 単位：-
 - 変更可能：Yes
-- 説明：`prefer_replica_location` を使用する場合に、Location の BE が高負荷のとき、クエリがより負荷の低い Location（読み取るすべての Tablet に利用可能なレプリカがある Location）に移動するかどうかです。高負荷の Location が移動させるクエリの割合は負荷に応じて増加します。負荷 1 では移動せず、負荷 1.5 以上ではすべて移動します。Location 内では、負荷の最も低い BE が優先されます。`false` の場合、すべてのクエリは元の Location に留まり、BE の順序も変わらず、メトリクス `replica_location_load_decisions` は負荷が変えたはずの内容だけを数えます。
+- 説明：`prefer_replica_location` を使用する場合に、Location の BE が高負荷のとき、クエリがより負荷の低い Location（読み取るすべての Tablet に利用可能なレプリカがある Location）に移動するかどうかです。高負荷の Location が移動させるクエリの割合は負荷に応じて増加します。負荷 1 では移動せず、負荷 1.5 以上ではすべて移動します。Location 内では、Tablet を持つ BE がすべて高負荷の場合にのみ高負荷の BE がその Tablet を読み取り、負荷の最も低い BE が優先されます。`false` の場合、すべてのクエリは元の Location に留まり、BE の順序も変わらず、メトリクス `replica_location_load_decisions` は負荷が変えたはずの内容だけを数えます。
 - 導入時期：v4.2
 
 ### `replica_location_hot_running_queries_per_core`

@@ -57,9 +57,9 @@ import java.util.stream.Collectors;
  * rows from such tablets does the query move to the nearest tier that has every tablet.
  *
  * <p>The tier also follows the load of the backends, as {@link BackendLoadTracker} sees it: a share of the queries of a
- * hot tier moves to a cooler tier that has every tablet, and the least loaded backends of a tier come first, when
- * replica_location_load_balance is true. Otherwise the load only counts what it would have changed, and the backends
- * keep the order of the locations alone.
+ * hot tier moves to a cooler tier that has every tablet, and inside a tier the hot backends read nothing that a backend
+ * that is not hot has, when replica_location_load_balance is true. Otherwise the load only counts what it would have
+ * changed, and the backends keep the order of the locations alone.
  */
 public class ReplicaLocationPreference {
     // The name of a tier that matches no backend.
@@ -334,9 +334,16 @@ public class ReplicaLocationPreference {
                 best.add(candidate);
             }
         }
-        // With replica_location_load_balance, the least loaded backends of the tier first: the backend selector takes the
-        // first of equally used ones. Without it, they keep the order of the locations alone.
+        // With replica_location_load_balance, a hot backend reads the tablet only when every backend of the tier that has it
+        // is hot, so that the backend selector, which spreads the tablets of a query over the candidates, keeps them off
+        // it; the least loaded first, as the selector takes the first of equally used ones. Without it, the candidates
+        // keep the order of the locations alone.
         if (best.size() > 1 && Config.replica_location_load_balance) {
+            List<T> notHot = best.stream().filter(candidate -> sortableLoad(backendId.applyAsLong(candidate)) < 1)
+                    .collect(Collectors.toList());
+            if (!notHot.isEmpty()) {
+                best = notHot;
+            }
             best.sort(Comparator.comparingDouble(candidate -> sortableLoad(backendId.applyAsLong(candidate))));
         }
         return best;
