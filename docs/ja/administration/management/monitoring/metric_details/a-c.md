@@ -45,7 +45,7 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 ## `backend_rtt_ms`
 
 - 単位: ミリ秒
-- 説明: この FE から BE へのネットワークの往復時間です。`backend_latency_probe_interval_ms` ごとに TCP 接続で測定し、直近 `backend_latency_probe_window` 回の測定の最小値を取ります。ラベル: `backend_id`、`host`。`prefer_replica_location` = `auto` のときに BE の Location を並べるために使われます。
+- 説明: この FE から BE へのネットワークの往復時間です。`backend_latency_probe_interval_ms` ごとに TCP 接続で測定し、直近 `backend_latency_probe_window` 回の測定の最小値を取り、成功した測定がない場合は `-1` です。ラベル: `backend_id`、`host`。`prefer_replica_location` = `auto` のときに BE の Location を並べるために使われます。
 
 ## `backend_running_queries`
 

@@ -45,7 +45,7 @@ For more information on how to build a monitoring service for your StarRocks clu
 ## `backend_rtt_ms`
 
 - Unit: ms
-- Description: Network round trip from this FE to a BE, measured by a TCP connection every `backend_latency_probe_interval_ms`; the minimum over the last `backend_latency_probe_window` probes. Labels: `backend_id`, `host`. Orders the BE locations for `prefer_replica_location` = `auto`.
+- Description: Network round trip from this FE to a BE, measured by a TCP connection every `backend_latency_probe_interval_ms`; the minimum over the last `backend_latency_probe_window` probes, `-1` when none of them succeeded. Labels: `backend_id`, `host`. Orders the BE locations for `prefer_replica_location` = `auto`.
 
 ## `backend_running_queries`
 
